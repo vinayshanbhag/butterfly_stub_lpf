@@ -128,7 +128,11 @@ with open("my_filter.json", "w") as f:
 | `warnings` | List of warning strings |
 
 Values are stored at full precision and rounded only when printed.
+## QUCS sim 
+<img src="2GHz_LPF_sim.png" width="800px" />
 
-## 3d rendered sample
+## 3d rendered pcb sample
 
-<img src="2GHz_lpf_pcb_render.png" width="500px" />
+<img src="2GHz_lpf_pcb_render.png" width="400px" />
+
+> **Status:** analytical first pass, calibrated against Qucs simulations. Yet to be verified in an EM solver and verified after fabrication.
