@@ -129,3 +129,6 @@ with open("my_filter.json", "w") as f:
 
 Values are stored at full precision and rounded only when printed.
 
+## 3d rendered sample
+
+<img src="2GHz_lpf_pcb_render.png" width="500px" />
