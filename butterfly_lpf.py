@@ -16,7 +16,7 @@ This is an analytical first pass. Verify in an EM solver and tune before fab.
 import math
 import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from scipy.special import j0, j1, y0, y1
 
 C0_MM_S = 2.99792458e11
@@ -29,6 +29,34 @@ W_IND_FLOOR_MM = 0.09   # narrowest inductor trace the solver may use (~JLC 3.5 
 W_IND_STEP_MM = 0.005
 MIN_GAP_MM = 0.15       # minimum copper-to-copper gap between neighbouring wings
 R_OUT_MAX_MM = 25.0
+
+# Supported design space
+FC_MIN_MHZ = 900.0
+FC_MAX_MHZ = 4000.0
+SUPPORTED_ORDERS = (3, 5)
+
+# ---------------------------------------------------------------------------
+# Board layout constants (EasyEDA unit = 10 mil = 0.254 mm)
+# ---------------------------------------------------------------------------
+UNIT_MM = 0.254
+SMA_TO_EDGE_U = 16.425                  # SMA centre -> board end
+SMA_CUTOUT_END_U = 13.4647              # SMA centre -> end of L2 launch cutout / ground fingers
+RAIL_WIDTH_U = 8.0                      # edge ground rail width
+SMA_TO_EDGE_MM = SMA_TO_EDGE_U * UNIT_MM
+SMA_CUTOUT_END_MM = SMA_CUTOUT_END_U * UNIT_MM
+STUB_KEEPOUT_MM = 1.0                   # end-stub wing must stay this far past the cutout end
+DEFAULT_BOARD_HEIGHT_MM = 22.86
+MIN_BOARD_HEIGHT_MM = 22.86             # connector via rows need at least this height
+RAIL_WIDTH_MM = RAIL_WIDTH_U * UNIT_MM
+BOARD_WIDTH_TOL_MM = 0.005              # tolerance when checking a requested width against limits
+
+# Meander rules (first-order, see plan_board_layout docstring)
+MEANDER_RUN_SPACING_H = 6.0             # edge-to-edge spacing between parallel runs, in substrate heights
+MEANDER_STUB_CLEAR_H = 4.0              # stub-wing edge to meander edge, in substrate heights
+MEANDER_RAIL_CLEAR_MM = 1.0             # meander tip to edge ground rail
+MEANDER_MIN_AMPLITUDE_MM = 0.3          # smallest meander run length worth drawing
+MEANDER_COUPLING_KL = 0.0195            # L12/L11 for 0.115-0.15 mm lines at 6h spacing (2-D field solve)
+MEANDER_BEND_CAL = 1.35                 # x Hammerstad bend length; fitted to Qucs (MCORN) meander runs
 
 # Qucs calibration (fitted to tuned Qucs results, Fc = 1, 2, 4 GHz, order 3)
 # Stub capacitance factor replaces the old fixed 0.72. Qucs-implied value
@@ -240,6 +268,336 @@ def solve_wing_outer_radius(
   )
 
 
+# ---------------------------------------------------------------------------
+# Board layout: width limits and meandered inductor lines
+# ---------------------------------------------------------------------------
+@dataclass
+class MeanderRules:
+  w: float        # inductor trace width (mm)
+  pitch: float    # centre-to-centre spacing of parallel runs (mm)
+  clear: float    # stub-wing outer extent -> run centre line (mm)
+  a_max: float    # largest allowed run amplitude from the line axis (mm)
+  a_min: float    # smallest worthwhile run amplitude (mm)
+  bend_mm: float  # path length removed per 90-degree bend to cancel its excess capacitance
+  k_l: float      # mutual-inductance ratio of adjacent runs
+
+
+def _meander_rules(design: Dict, board_height_mm: float) -> MeanderRules:
+  """Geometry rules that keep a meandered inductor electrically equal to a straight one.
+
+  * Runs are spaced MEANDER_RUN_SPACING_H x h apart (edge to edge). At 6h the 2-D field
+    solution gives L12/L11 = 0.0195 and a capacitive coupling ~5x smaller, so the
+    remaining coupling is a first-order correction (compensated in _solve_meander).
+  * Each unmitered 90-degree bend adds electrical length (Hammerstad excess capacitance,
+    scaled by MEANDER_BEND_CAL to match Qucs corner-element runs); that length is removed
+    from the path (about 0.09 mm per bend at 0.115 mm width).
+  * Runs stay MEANDER_STUB_CLEAR_H x h clear of the stub wings and
+    MEANDER_RAIL_CLEAR_MM clear of the edge ground rails.
+  """
+  stackup = StackupParams()
+  ms = design["microstrip"]
+  w = ms["Inductor_Trace_Width_mm"]
+  z_hi = ms["Inductor_Z_hi_Ohm"]
+  er_eff = ms["Inductor_Er_eff"]
+  h = stackup.h_mm
+  # Hammerstad right-angle bend excess capacitance (w/h < 1), pF
+  cb_pf = ((10.35 * stackup.er + 2.5) * (w / h) + (2.6 * stackup.er + 5.64)) * (w * 1e-3)
+  c_line_pf_per_mm = math.sqrt(er_eff) / (z_hi * C0_MM_S) * 1e12
+  rail_inner_mm = board_height_mm / 2.0 - RAIL_WIDTH_MM
+  return MeanderRules(
+      w=w,
+      pitch=w + MEANDER_RUN_SPACING_H * h,
+      clear=MEANDER_STUB_CLEAR_H * h + w / 2.0,
+      a_max=rail_inner_mm - MEANDER_RAIL_CLEAR_MM - w / 2.0,
+      a_min=MEANDER_MIN_AMPLITUDE_MM,
+      bend_mm=MEANDER_BEND_CAL * cb_pf / c_line_pf_per_mm,
+      k_l=MEANDER_COUPLING_KL,
+  )
+
+
+def _solve_meander(
+    ell: float, d: float, hc_a: float, hc_b: float, r: MeanderRules
+) -> Optional[Dict]:
+  """Fit an inductor line of electrical path length `ell` between two stub apexes
+  that are only `d` apart (d <= ell).
+
+  The line runs straight along the axis to a serpentine of K pitches (K+1 vertical runs
+  of amplitude A), then straight on to the next apex. Path length = d + 2*K*A, so
+  A = (ell_target - d) / (2K). ell_target is ell minus the bend-capacitance
+  equivalent length plus the length that restores the inductance lost to mutual
+  coupling of the antiparallel runs. Returns None if it cannot be drawn.
+  """
+  if d > ell + 1e-9:
+    return None
+  if ell - d <= 1e-9:
+    return {"type": "straight", "K": 0, "A_mm": 0.0, "d_mm": d, "ell_mm": ell}
+
+  rect = d - hc_a - hc_b - 2.0 * r.clear      # free length between wing clearances
+  K, A = 1, 0.0
+  for K in range(1, 101):
+    A = (ell - d) / (2.0 * K)
+    for _ in range(20):
+      overlap = A if K == 1 else 2.0 * A * (K - 1)
+      target = ell - (2 * K + 2) * r.bend_mm + 2.0 * r.k_l * overlap
+      a_new = (target - d) / (2.0 * K)
+      if abs(a_new - A) < 1e-10:
+        A = a_new
+        break
+      A = a_new
+    if A <= r.a_max + 1e-9:
+      break
+  else:
+    return None
+  if A < r.a_min - 1e-9:
+    return None
+  if K * r.pitch > rect + 1e-9:
+    return None
+  return {"type": "meander", "K": K, "A_mm": A, "d_mm": d, "ell_mm": ell}
+
+
+def _meander_path(d: float, hc_a: float, hc_b: float, plan: Dict, r: MeanderRules) -> List[Tuple[float, float]]:
+  """Centre-line vertices (mm) from the left apex (0, 0) to the right apex (d, 0)."""
+  if plan["type"] == "straight":
+    return [(0.0, 0.0), (d, 0.0)]
+  K, A = plan["K"], plan["A_mm"]
+  rect = d - hc_a - hc_b - 2.0 * r.clear
+  x0 = hc_a + r.clear + (rect - K * r.pitch) / 2.0     # serpentine centred between wings
+  pts = [(0.0, 0.0), (x0, 0.0)]
+  y = 0.0
+  for k in range(K + 1):
+    xk = x0 + k * r.pitch
+    if k == 0:
+      y_to = A
+    elif k < K:
+      y_to = -y
+    else:
+      y_to = 0.0
+    pts.append((xk, y_to))
+    if k < K:
+      pts.append((xk + r.pitch, y_to))
+    y = y_to
+  pts.append((d, 0.0))
+  return pts
+
+
+def _meander_d_range(
+    ell: float, hc_a: float, hc_b: float, r: MeanderRules, step: float = 0.02
+) -> Tuple[float, Optional[float]]:
+  """(smallest apex distance reachable by meandering, largest meandered distance).
+
+  The second value is None when meandering is impossible (line too short to benefit).
+  Distances between it and `ell` cannot be drawn (the jog would be smaller than
+  MEANDER_MIN_AMPLITUDE_MM).
+  """
+  def ok(d: float) -> bool:
+    res = _solve_meander(ell, d, hc_a, hc_b, r)
+    return res is not None and res["type"] == "meander"
+
+  floor_d = hc_a + hc_b + 2.0 * r.clear + r.pitch
+  first = last = None
+  d = ell - step
+  while d >= floor_d - 1e-9:
+    if ok(d):
+      if first is None:
+        first = d
+      last = d
+    elif first is not None:
+      break
+    d -= step
+  if first is None:
+    return ell, None
+
+  lo, hi = first, min(first + step, ell)            # lo feasible, hi not
+  for _ in range(40):
+    mid = 0.5 * (lo + hi)
+    if ok(mid):
+      lo = mid
+    else:
+      hi = mid
+  d_max_meander = lo
+
+  lo, hi = last - step, last                        # lo infeasible, hi feasible
+  for _ in range(40):
+    mid = 0.5 * (lo + hi)
+    if ok(mid):
+      hi = mid
+    else:
+      lo = mid
+  return hi, d_max_meander
+
+
+def _stub_half_chord(e: Dict) -> float:
+  return e.get(
+      "half_chord_mm",
+      e["r_out_mm"] * math.sin(math.radians(e["sector_angle_deg"] / 2.0)),
+  )
+
+
+def _layout_limits(design: Dict, board_height_mm: float) -> Dict:
+  els = design["elements"]
+  stubs = [e for e in els if "r_out_mm" in e]
+  inds = [e for e in els if "length_mm" in e]
+  rules = _meander_rules(design, board_height_mm)
+
+  feeder = (
+      SMA_CUTOUT_END_MM + STUB_KEEPOUT_MM + _stub_half_chord(stubs[0]),
+      SMA_CUTOUT_END_MM + STUB_KEEPOUT_MM + _stub_half_chord(stubs[-1]),
+  )
+  fixed = 2.0 * SMA_TO_EDGE_MM + feeder[0] + feeder[1]
+
+  cache: Dict[Tuple, Tuple] = {}
+  rows = []
+  for i, ind in enumerate(inds):
+    ell = ind["length_mm"]
+    hc_a, hc_b = _stub_half_chord(stubs[i]), _stub_half_chord(stubs[i + 1])
+    key = (round(ell, 6), round(hc_a, 6), round(hc_b, 6))
+    if key not in cache:
+      cache[key] = _meander_d_range(ell, hc_a, hc_b, rules)
+    d_min, d_max_m = cache[key]
+    rows.append({"ell": ell, "hc_a": hc_a, "hc_b": hc_b, "d_min": d_min, "d_max_m": d_max_m})
+
+  max_w = fixed + sum(r["ell"] for r in rows)
+  min_w = fixed + sum(r["d_min"] for r in rows)
+  avail = sum(r["ell"] - r["d_min"] for r in rows)
+
+  gap = None   # widths just below max that would need a jog too small to draw
+  if avail > 1e-9:
+    need = 0.0
+    for r_ in rows:
+      a_i = r_["ell"] - r_["d_min"]
+      if a_i > 1e-9 and r_["d_max_m"] is not None:
+        need = max(need, (r_["ell"] - r_["d_max_m"]) * avail / a_i)
+    if need > 1e-9:
+      gap = (max_w - need, max_w)
+
+  return {
+      "min_width_mm": min_w,
+      "max_width_mm": max_w,
+      "unrealisable_width_range_mm": gap,
+      "feeder_mm": feeder,
+      "fixed_mm": fixed,
+      "rows": rows,
+      "rules": rules,
+      "stubs": stubs,
+      "inductors": inds,
+  }
+
+
+def compute_board_width_limits(
+    design: Dict, board_height_mm: float = DEFAULT_BOARD_HEIGHT_MM
+) -> Dict:
+  """Board width limits (SMA edge to SMA edge) for a design, in mm.
+
+  * max_width_mm: straight inductor lines, minimum essential feeder lengths,
+    and the two SMA footprints. Wider boards are allowed: the feeders are simply
+    lengthened (see plan_board_layout).
+  * min_width_mm: same, but every inductor line meandered as tightly as the rules in
+    _meander_rules allow (the filter response is kept equal by construction).
+  * unrealisable_width_range_mm: (low, high) just under max_width_mm where the required
+    meander would be smaller than MEANDER_MIN_AMPLITUDE_MM; None if no such range.
+
+  Board height is the fixed 22.86 mm by default; the edge ground rails are unchanged.
+  Minimum feeder length = SMA centre to end of the L2 launch cutout + 1 mm keep-out +
+  the end stub's half-chord, so the stub never sits over the launch structure.
+  """
+  lim = _layout_limits(design, board_height_mm)
+  return {
+      "min_width_mm": lim["min_width_mm"],
+      "max_width_mm": lim["max_width_mm"],
+      "unrealisable_width_range_mm": lim["unrealisable_width_range_mm"],
+      "board_height_mm": board_height_mm,
+  }
+
+
+def plan_board_layout(
+    design: Dict,
+    board_width_mm: Optional[float] = None,
+    board_height_mm: float = DEFAULT_BOARD_HEIGHT_MM,
+) -> Dict:
+  """Decide stub positions, feeder lengths and inductor geometry (straight or
+  meandered) for a requested board width. All coordinates are in mm, centred on X = 0.
+
+  * board_width_mm=None or the maximum width: straight inductor lines, minimum feeders.
+  * Between the minimum and maximum width: inductor lines meandered by just enough.
+  * Above the maximum width: straight inductor lines, and both feeder lines are
+    lengthened by the same amount (half the excess each) to fill the board.
+  """
+  lim = _layout_limits(design, board_height_mm)
+  lo, hi = lim["min_width_mm"], lim["max_width_mm"]
+  W = hi if board_width_mm is None else float(board_width_mm)
+  if W < lo - BOARD_WIDTH_TOL_MM:
+    raise ValueError(
+        f"Board width {W:.2f} mm is below the minimum of {lo:.2f} mm for this design."
+    )
+  W = max(W, lo)
+  # Extra length beyond the straight-line maximum goes into the feeders, split evenly.
+  feeder_extra = W - hi if W > hi + BOARD_WIDTH_TOL_MM else 0.0
+
+  rows, rules = lim["rows"], lim["rules"]
+  compress = max(hi - W, 0.0)
+  avail = sum(r["ell"] - r["d_min"] for r in rows)
+  plans: List[Dict] = []
+  for r_ in rows:
+    if compress <= 1e-9 or avail <= 1e-9:
+      c_i = 0.0
+    else:
+      c_i = compress * (r_["ell"] - r_["d_min"]) / avail
+    d_i = r_["ell"] - c_i
+    plan = _solve_meander(r_["ell"], d_i, r_["hc_a"], r_["hc_b"], rules)
+    if plan is None:
+      gap = lim["unrealisable_width_range_mm"]
+      hint = (
+          f" Widths between {gap[0]:.2f} and {gap[1]:.2f} mm cannot be drawn "
+          f"(the meander would be smaller than {MEANDER_MIN_AMPLITUDE_MM} mm); "
+          f"use {gap[1]:.2f} mm (straight lines) or at most {gap[0]:.2f} mm."
+          if gap else ""
+      )
+      raise ValueError(f"Board width {W:.2f} mm cannot be realised.{hint}")
+    plans.append(plan)
+
+  d_list = [p_["d_mm"] for p_ in plans]
+  apex_x = [-sum(d_list) / 2.0]
+  for d_i in d_list:
+    apex_x.append(apex_x[-1] + d_i)
+
+  inductors = []
+  n = len(plans)
+  for i, (r_, plan) in enumerate(zip(rows, plans)):
+    j = n - 1 - i
+    if (
+        j < i
+        and plan["type"] == "meander"
+        and plans[j]["type"] == "meander"
+        and abs(plans[j]["d_mm"] - plan["d_mm"]) < 1e-9
+        and abs(rows[j]["ell"] - r_["ell"]) < 1e-9
+    ):
+      path = [(-x, y) for x, y in reversed(inductors[j]["path_mm"])]    # mirror image
+    else:
+      local = _meander_path(plan["d_mm"], r_["hc_a"], r_["hc_b"], plan, rules)
+      path = [(apex_x[i] + x, y) for x, y in local]
+    inductors.append({**plan, "path_mm": path, "width_mm": rules.w})
+
+  y_max = max(
+      (abs(y) + rules.w / 2.0 for ind in inductors if ind["type"] == "meander" for _, y in ind["path_mm"]),
+      default=0.0,
+  )
+  return {
+      "board_width_mm": W,
+      "board_height_mm": board_height_mm,
+      "min_width_mm": lo,
+      "max_width_mm": hi,
+      "feeder_mm": (
+          lim["feeder_mm"][0] + feeder_extra / 2.0,
+          lim["feeder_mm"][1] + feeder_extra / 2.0,
+      ),
+      "feeder_extension_mm_per_side": feeder_extra / 2.0,
+      "stub_apex_x_mm": apex_x,
+      "inductors": inductors,
+      "meander_y_max_mm": y_max,
+      "unrealisable_width_range_mm": lim["unrealisable_width_range_mm"],
+  }
+
+
 def design_butterfly_lowpass(
     fc_mhz: float,
     order: int,
@@ -247,10 +605,12 @@ def design_butterfly_lowpass(
     z0: float = 50.0,
     ripple_db: float = 0.1,
 ) -> Dict:
-  if not (900.0 <= fc_mhz <= 4000.0):
-    raise ValueError("Cutoff frequency Fc must be between 900 MHz and 4000 MHz.")
-  if order not in (3, 5):
-    raise ValueError("Filter order must be 3 or 5")
+  if not (FC_MIN_MHZ <= fc_mhz <= FC_MAX_MHZ):
+    raise ValueError(
+        f"Cutoff frequency Fc must be between {FC_MIN_MHZ:g} MHz and {FC_MAX_MHZ:g} MHz."
+    )
+  if order not in SUPPORTED_ORDERS:
+    raise ValueError("Filter order must be 3 or 5.")
 
   stackup = StackupParams()
   fc_hz = fc_mhz * 1e6
@@ -398,7 +758,7 @@ def design_butterfly_lowpass(
       + stubs[order]["half_chord_mm"]
   )
 
-  return {
+  result = {
       "inputs": {
           "Fc_MHz": fc_mhz,
           "Order": order,
@@ -416,9 +776,16 @@ def design_butterfly_lowpass(
           "Inductor_Er_eff": er_eff_hi,
       },
       "elements": elements,
-      "estimated_core_length_mm": core_length_mm,
+      "estimated_core_length_mm": core_length_mm,  # straight inductor lines
       "warnings": warnings,
   }
+
+  # Board width range (SMA edge to SMA edge): min = meandered inductors, max = straight.
+  limits = compute_board_width_limits(result)
+  result["min_board_width_mm"] = limits["min_width_mm"]
+  result["max_board_width_mm"] = limits["max_width_mm"]
+  result["board_height_mm"] = DEFAULT_BOARD_HEIGHT_MM
+  return result
 
 
 def print_report(result: Dict) -> None:
@@ -443,8 +810,14 @@ def print_report(result: Dict) -> None:
   )
   print(
       f"Estimated Filter Length   : {result['estimated_core_length_mm']:.2f} mm "
-      f"(outer stub edge to edge, along the line)"
+      f"(straight inductor lines, outer stub edge to edge)"
   )
+  if "min_board_width_mm" in result:
+    print(
+        f"Board Width Range         : {result['min_board_width_mm']:.2f} mm (meandered inductors) to "
+        f"{result['max_board_width_mm']:.2f} mm (straight inductors; wider boards extend the feeders), "
+        f"height {result.get('board_height_mm', DEFAULT_BOARD_HEIGHT_MM):.2f} mm"
+    )
   print("-" * 78)
 
   for el in result["elements"]:
@@ -475,24 +848,39 @@ def print_report(result: Dict) -> None:
   print("=" * 78)
 
 
-def generate_easyeda_butterfly_lpf(payload: Dict[str, Any]) -> str:
+def generate_easyeda_butterfly_lpf(
+    payload: Dict[str, Any],
+    board_width_mm: Optional[float] = None,
+    board_height_mm: float = DEFAULT_BOARD_HEIGHT_MM,
+) -> str:
     """
-    Converts a butterfly stub low-pass filter JSON payload (order 3, 5, or 7)
-    into an EasyEDA Standard PCB JSON string complete with edge-launch SMA
-    connectors, impedance tapers, Layer 2 launch cutouts, Layer 4 ground plane,
-    conditional solder mask openings over filter/feeder traces, dynamic board
-    length sizing, stitching vias, and centered bottom silkscreen parameter text.
+    Converts a butterfly stub low-pass filter JSON payload (order 3 or 5) from
+    design_butterfly_lowpass into an EasyEDA Standard PCB JSON string complete
+    with edge-launch SMA connectors, impedance tapers, Layer 2 launch cutouts,
+    Layer 3/4 ground planes, conditional solder mask openings, stitching vias,
+    edge ground rails, and a centred bottom silkscreen label.
 
     Stackup is fixed (JLC04161H-7628); the only user option is solder mask on/off.
 
-    Board sizing: the board is 50 mm long (SMA edge to SMA edge) whenever the
-    filter fits. The filter fits if the outer edge of each end stub wing stays at
-    least STUB_KEEPOUT_MM clear of the end of the L2 launch cutout (which is also
-    where the coplanar ground fingers end). Otherwise the board is lengthened,
-    symmetrically, by just enough to meet that clearance. The board height is
-    fixed; a ValueError is raised if a stub is too large for it.
+    Parameters
+    ----------
+    payload:
+        Dict returned by design_butterfly_lowpass (includes min_board_width_mm and
+        max_board_width_mm).
+    board_width_mm:
+        Board size along the signal path, SMA edge to SMA edge. Must be at least
+        payload["min_board_width_mm"]. The inductor lines are drawn straight at
+        payload["max_board_width_mm"] and are meandered by just the amount needed at
+        smaller widths. Above the maximum, the inductor lines stay straight and both
+        feeder lines are lengthened equally to fill the board. None = maximum width.
+        Widths in the small range just under the maximum, where the meander would
+        be too small to draw, are rejected with a ValueError.
+    board_height_mm:
+        Board size across the signal path. Default 22.86 mm (the minimum supported
+        for now); larger values move the edge ground rails and via rows outward and
+        give meanders more room.
     """
-    MM_TO_UNIT = 1.0 / 0.254  # EasyEDA internal unit = 10 mil = 0.254 mm
+    MM_TO_UNIT = 1.0 / UNIT_MM
 
     inputs = payload["inputs"]
     microstrip = payload["microstrip"]
@@ -505,63 +893,44 @@ def generate_easyeda_butterfly_lpf(payload: Dict[str, Any]) -> str:
 
     w_50 = microstrip["50_Ohm_Trace_Width_mm"] * MM_TO_UNIT
 
-    # 1. Calculate stub center X-coordinates along Y = 0
-    stub_positions_x: List[float] = []
-    inductor_segments: List[tuple] = []
+    # 1. Validate requested board size against the design's limits
+    # -------------------------------------------------------------------------
+    if board_height_mm < MIN_BOARD_HEIGHT_MM - BOARD_WIDTH_TOL_MM:
+        raise ValueError(
+            f"Board height {board_height_mm:.2f} mm is below the supported minimum "
+            f"of {MIN_BOARD_HEIGHT_MM:.2f} mm."
+        )
+    lo = payload.get("min_board_width_mm")
+    if lo is None:
+        lo = compute_board_width_limits(payload)["min_width_mm"]
+    if board_width_mm is not None and board_width_mm < lo - BOARD_WIDTH_TOL_MM:
+        raise ValueError(
+            f"Board width {board_width_mm:.2f} mm is below the minimum of "
+            f"{lo:.2f} mm for this design."
+        )
 
-    curr_x = 0.0
-    for el in elements:
-        el_name = el["element"]
-        if "Butterfly Stub" in el_name:
-            stub_positions_x.append(curr_x)
-        elif "Series Inductor" in el_name:
-            length_u = el["length_mm"] * MM_TO_UNIT
-            start_x = curr_x
-            end_x = curr_x + length_u
-            trace_w_mm = el.get("trace_width_mm", microstrip["Inductor_Trace_Width_mm"])
-            inductor_segments.append((start_x, end_x, trace_w_mm * MM_TO_UNIT))
-            curr_x = end_x
+    # 2. Stub positions, feeder lengths, inductor geometry for that width
+    # -------------------------------------------------------------------------
+    layout = plan_board_layout(payload, board_width_mm, board_height_mm)
 
-    # Center the entire filter core around X = 0
-    core_span_u = curr_x
-    core_span_mm = core_span_u * 0.254
-    x_offset = -core_span_u / 2.0
-    stub_positions_x = [x + x_offset for x in stub_positions_x]
-    inductor_segments = [
-        (x1 + x_offset, x2 + x_offset, w) for x1, x2, w in inductor_segments
+    stub_positions_x: List[float] = [x * MM_TO_UNIT for x in layout["stub_apex_x_mm"]]
+    inductor_paths: List[tuple] = [
+        (
+            [(x * MM_TO_UNIT, y * MM_TO_UNIT) for x, y in ind["path_mm"]],
+            ind["width_mm"] * MM_TO_UNIT,
+        )
+        for ind in layout["inductors"]
     ]
-
     x_first_stub = stub_positions_x[0]
     x_last_stub = stub_positions_x[-1]
 
-    # 2. Board Length Sizing (50 mm if the filter fits, otherwise extended)
-    # -------------------------------------------------------------------------
-    SMA_TO_EDGE_U = 16.425              # SMA centre -> board end
-    SMA_CUTOUT_END_U = 13.4647          # SMA centre -> end of L2 cutout / ground fingers
-    STUB_KEEPOUT_MM = 1.0               # wing edge must stay this far past the cutout end
-    DEFAULT_BOARD_LEN_MM = 50.0
-
-    first_stub = next(e for e in elements if "Butterfly Stub" in e["element"])
-    last_stub = [e for e in elements if "Butterfly Stub" in e["element"]][-1]
-    half_chord_mm = max(
-        e.get(
-            "half_chord_mm",
-            e["r_out_mm"] * math.sin(math.radians(e["sector_angle_deg"] / 2.0)),
-        )
-        for e in (first_stub, last_stub)
-    )
-    # Distance needed from SMA centre to the first apex so the wing clears the cutout.
-    min_sma_to_apex_u = (
-        SMA_CUTOUT_END_U + (STUB_KEEPOUT_MM + half_chord_mm) * MM_TO_UNIT
-    )
-
-    default_sma_x = -(DEFAULT_BOARD_LEN_MM * MM_TO_UNIT) / 2.0 + SMA_TO_EDGE_U
-    sma_x_left = min(default_sma_x, x_first_stub - min_sma_to_apex_u)
-    sma_x_right = -sma_x_left            # filter is centred on X = 0
+    sma_x_left = x_first_stub - layout["feeder_mm"][0] * MM_TO_UNIT
+    sma_x_right = x_last_stub + layout["feeder_mm"][1] * MM_TO_UNIT
     board_x_left = sma_x_left - SMA_TO_EDGE_U
-    board_x_right = -board_x_left
+    board_x_right = sma_x_right + SMA_TO_EDGE_U
 
-    board_y_half = 45.0  # 11.43 mm half-height (22.86 mm total height)
+    board_y_half = (board_height_mm / 2.0) * MM_TO_UNIT   # 45 units for 22.86 mm
+    rail_y = board_y_half - RAIL_WIDTH_U                  # inner edge of edge ground rails (37 units)
 
     shapes: List[str] = []
     gid_counter = 100
@@ -617,17 +986,17 @@ def generate_easyeda_butterfly_lpf(payload: Dict[str, Any]) -> str:
                 path_d = "M " + " L ".join(pts) + " Z"
                 shapes.append(f"SOLIDREGION~1~RF_IN~{path_d}~solid~{next_gid()}~~~~0")
 
-    # Edge ground rails start at |Y| = 37 units; keep wings >= 1 mm (about 4 units) clear.
-    if max_r_out_u > 37.0 - 4.0:
+    # Edge ground rails start at |Y| = rail_y; keep wings >= 1 mm (about 4 units) clear.
+    if max_r_out_u > rail_y - 4.0:
         raise ValueError(
             f"Stub outer radius {max_r_out_u * 0.254:.2f} mm is too large for the "
             f"fixed board height / edge ground rails."
         )
 
-    for x1, x2, w in inductor_segments:
-        shapes.append(
-            f"TRACK~{fmt(w)}~1~RF_IN~{fmt(x1)} 0 {fmt(x2)} 0~{next_gid()}~0"
-        )
+    # Inductor lines: one TRACK polyline per inductor (straight or meandered).
+    for pts_u, w in inductor_paths:
+        pts_str = " ".join(f"{fmt(x)} {fmt(y)}" for x, y in pts_u)
+        shapes.append(f"TRACK~{fmt(w)}~1~RF_IN~{pts_str}~{next_gid()}~0")
 
     # 4. 50-Ohm Launch Tracks & Impedance-Matching Tapers (Layer 1)
     # -------------------------------------------------------------------------
@@ -660,7 +1029,8 @@ def generate_easyeda_butterfly_lpf(payload: Dict[str, Any]) -> str:
     if not solder_mask_on:
         sm_rf_x1 = sma_x_left + 9.4488
         sm_rf_x2 = sma_x_right - 9.4488
-        sm_rf_y = max(max_r_out_u + 1.5, 6.0)
+        sm_rf_y = max(max_r_out_u, layout["meander_y_max_mm"] * MM_TO_UNIT) + 1.5
+        sm_rf_y = max(sm_rf_y, 6.0)
         shapes.append(
             f"SOLIDREGION~7~~M {fmt(sm_rf_x1)} {fmt(-sm_rf_y)} "
             f"L {fmt(sm_rf_x2)} {fmt(-sm_rf_y)} "
@@ -714,35 +1084,38 @@ def generate_easyeda_butterfly_lpf(payload: Dict[str, Any]) -> str:
     cpw_outer_r = board_x_right
     cpw_pad_r = sma_x_right - 13.4647
 
+    yt, yb = fmt(board_y_half), fmt(-board_y_half)
+    yrt, yrb = fmt(rail_y), fmt(-rail_y)
+
     shapes.append(
-        f"COPPERAREA~1~1~GND~M {fmt(cpw_outer_l)} 37 L {fmt(cpw_outer_l)} 45 "
-        f"L {fmt(cpw_outer_r)} 45 L {fmt(cpw_outer_r)} 37 Z~1~solid~{next_gid()}~spoke~none~~0~{next_gid()}~1~1~2~1~yes~0"
+        f"COPPERAREA~1~1~GND~M {fmt(cpw_outer_l)} {yrt} L {fmt(cpw_outer_l)} {yt} "
+        f"L {fmt(cpw_outer_r)} {yt} L {fmt(cpw_outer_r)} {yrt} Z~1~solid~{next_gid()}~spoke~none~~0~{next_gid()}~1~1~2~1~yes~0"
     )
     shapes.append(
-        f"COPPERAREA~1~1~GND~M {fmt(cpw_outer_l)} -45 L {fmt(cpw_outer_l)} -37 "
-        f"L {fmt(cpw_outer_r)} -37 L {fmt(cpw_outer_r)} -45 Z~1~solid~{next_gid()}~spoke~none~~0~{next_gid()}~9~1~2~1~yes~0"
+        f"COPPERAREA~1~1~GND~M {fmt(cpw_outer_l)} {yb} L {fmt(cpw_outer_l)} {yrb} "
+        f"L {fmt(cpw_outer_r)} {yrb} L {fmt(cpw_outer_r)} {yb} Z~1~solid~{next_gid()}~spoke~none~~0~{next_gid()}~9~1~2~1~yes~0"
     )
 
     shapes.append(
         f"COPPERAREA~1~1~GND~M {fmt(cpw_inner_l)} -5.5433 L {fmt(cpw_outer_l)} -5.5433 "
-        f"L {fmt(cpw_outer_l)} -45 L {fmt(cpw_inner_l)} -45 L {fmt(cpw_inner_l)} -9.3228 "
+        f"L {fmt(cpw_outer_l)} {yb} L {fmt(cpw_inner_l)} {yb} L {fmt(cpw_inner_l)} -9.3228 "
         f"L {fmt(cpw_pad_l)} -9.3228 L {fmt(cpw_pad_l)} -3.7795 Z~0.5~solid~{next_gid()}~spoke~none~~0~{next_gid()}~2~1~2~1~yes~0"
     )
     shapes.append(
-        f"COPPERAREA~1~1~GND~M {fmt(cpw_outer_l)} 45 L {fmt(cpw_outer_l)} 5.5433 "
+        f"COPPERAREA~1~1~GND~M {fmt(cpw_outer_l)} {yt} L {fmt(cpw_outer_l)} 5.5433 "
         f"L {fmt(cpw_inner_l)} 5.5433 L {fmt(cpw_pad_l)} 3.7795 L {fmt(cpw_pad_l)} 9.3228 "
-        f"L {fmt(cpw_inner_l)} 9.3228 L {fmt(cpw_inner_l)} 45 Z~0.5~solid~{next_gid()}~spoke~none~~0~{next_gid()}~3~1~2~1~yes~0"
+        f"L {fmt(cpw_inner_l)} 9.3228 L {fmt(cpw_inner_l)} {yt} Z~0.5~solid~{next_gid()}~spoke~none~~0~{next_gid()}~3~1~2~1~yes~0"
     )
 
     shapes.append(
-        f"COPPERAREA~1~1~GND~M {fmt(cpw_inner_r)} 45 L {fmt(cpw_inner_r)} 9.3228 "
+        f"COPPERAREA~1~1~GND~M {fmt(cpw_inner_r)} {yt} L {fmt(cpw_inner_r)} 9.3228 "
         f"L {fmt(cpw_pad_r)} 9.3228 L {fmt(cpw_pad_r)} 3.7795 L {fmt(cpw_inner_r)} 5.5433 "
-        f"L {fmt(cpw_outer_r)} 5.5433 L {fmt(cpw_outer_r)} 45 Z~0.5~solid~{next_gid()}~spoke~none~~0~{next_gid()}~4~1~2~1~yes~0"
+        f"L {fmt(cpw_outer_r)} 5.5433 L {fmt(cpw_outer_r)} {yt} Z~0.5~solid~{next_gid()}~spoke~none~~0~{next_gid()}~4~1~2~1~yes~0"
     )
     shapes.append(
-        f"COPPERAREA~1~1~GND~M {fmt(cpw_outer_r)} -45 L {fmt(cpw_outer_r)} -5.5433 "
+        f"COPPERAREA~1~1~GND~M {fmt(cpw_outer_r)} {yb} L {fmt(cpw_outer_r)} -5.5433 "
         f"L {fmt(cpw_inner_r)} -5.5433 L {fmt(cpw_pad_r)} -3.7795 L {fmt(cpw_pad_r)} -9.3228 "
-        f"L {fmt(cpw_inner_r)} -9.3228 L {fmt(cpw_inner_r)} -45 Z~0.5~solid~{next_gid()}~spoke~none~~0~{next_gid()}~5~1~2~1~yes~0"
+        f"L {fmt(cpw_inner_r)} -9.3228 L {fmt(cpw_inner_r)} {yb} Z~0.5~solid~{next_gid()}~spoke~none~~0~{next_gid()}~5~1~2~1~yes~0"
     )
 
     # 8. Solder Mask Pullback Windows Over Edge Ground Rails (Top Layer 7 & Bottom Layer 8)
@@ -755,14 +1128,14 @@ def generate_easyeda_butterfly_lpf(payload: Dict[str, Any]) -> str:
     for sm_layer in (7, 8):
         shapes.append(
             f"SOLIDREGION~{sm_layer}~~M {fmt(sm_l_outer)} -15 L {fmt(sm_l_inner)} -15 "
-            f"L {fmt(sm_l_inner)} -37 L {fmt(sm_r_inner)} -37 L {fmt(sm_r_inner)} -14.5 "
-            f"L {fmt(sm_r_outer)} -14.5 L {fmt(sm_r_outer)} -45 L {fmt(sm_l_outer)} -45 "
+            f"L {fmt(sm_l_inner)} {yrb} L {fmt(sm_r_inner)} {yrb} L {fmt(sm_r_inner)} -14.5 "
+            f"L {fmt(sm_r_outer)} -14.5 L {fmt(sm_r_outer)} {yb} L {fmt(sm_l_outer)} {yb} "
             f"L {fmt(sm_l_outer)} -15 Z~solid~{next_gid()}~~~~0"
         )
         shapes.append(
             f"SOLIDREGION~{sm_layer}~~M {fmt(sm_r_outer)} 15 L {fmt(sm_r_inner)} 15 "
-            f"L {fmt(sm_r_inner)} 37 L {fmt(sm_l_inner)} 37 L {fmt(sm_l_inner)} 14.5 "
-            f"L {fmt(sm_l_outer)} 14.5 L {fmt(sm_l_outer)} 45 L {fmt(sm_r_outer)} 45 "
+            f"L {fmt(sm_r_inner)} {yrt} L {fmt(sm_l_inner)} {yrt} L {fmt(sm_l_inner)} 14.5 "
+            f"L {fmt(sm_l_outer)} 14.5 L {fmt(sm_l_outer)} {yt} L {fmt(sm_r_outer)} {yt} "
             f"L {fmt(sm_r_outer)} 15 Z~solid~{next_gid()}~~~~0"
         )
 
@@ -788,15 +1161,15 @@ def generate_easyeda_butterfly_lpf(payload: Dict[str, Any]) -> str:
     notch_inner_r = board_x_right - 5.925
 
     outline_segments = [
-        (board_x_left, -45.0, board_x_right, -45.0),
-        (board_x_right, 45.0, board_x_left, 45.0),
-        (board_x_left, -45.0, board_x_left, -16.5354),
-        (board_x_left, 16.5354, board_x_left, 45.0),
+        (board_x_left, -board_y_half, board_x_right, -board_y_half),
+        (board_x_right, board_y_half, board_x_left, board_y_half),
+        (board_x_left, -board_y_half, board_x_left, -16.5354),
+        (board_x_left, 16.5354, board_x_left, board_y_half),
         (notch_inner_l, -13.7795, notch_inner_l, 13.7795),
         (board_x_left + 1.1654, -15.1181, notch_inner_l - 1.2321, -15.1181),
         (board_x_left + 1.1654, 15.1181, notch_inner_l - 1.2321, 15.1181),
-        (board_x_right, -45.0, board_x_right, -16.5354),
-        (board_x_right, 16.5354, board_x_right, 45.0),
+        (board_x_right, -board_y_half, board_x_right, -16.5354),
+        (board_x_right, 16.5354, board_x_right, board_y_half),
         (notch_inner_r, -13.7795, notch_inner_r, 13.7795),
         (notch_inner_r + 1.2321, -15.1181, board_x_right - 1.1654, -15.1181),
         (notch_inner_r + 1.2321, 15.1181, board_x_right - 1.1654, 15.1181),
@@ -826,8 +1199,8 @@ def generate_easyeda_butterfly_lpf(payload: Dict[str, Any]) -> str:
     via_pitch = (via_x_last - via_x_first) / n_gaps      # <= 10 units, symmetric
     for i in range(n_gaps + 1):
         vx = via_x_first + i * via_pitch
-        via_coords.append((vx, -41.0))
-        via_coords.append((vx, 41.0))
+        via_coords.append((vx, -(board_y_half - 4.0)))
+        via_coords.append((vx, board_y_half - 4.0))
 
     for base_x, sign in ((sma_x_left, 1.0), (sma_x_right, -1.0)):
         for dx in (-13.0, -8.0, -3.0, 2.0, 7.0):
@@ -950,9 +1323,9 @@ def generate_easyeda_butterfly_lpf(payload: Dict[str, Any]) -> str:
         ],
         "BBox": {
             "x": round(board_x_left - 31.0, 2),
-            "y": -60.5,
+            "y": round(-(board_y_half + 15.5), 2),
             "width": round(total_w, 2),
-            "height": 121.0,
+            "height": round(2.0 * (board_y_half + 15.5), 2),
         },
         "preference": {"hideFootprints": "", "hideNets": ""},
         "DRCRULE": {
@@ -974,9 +1347,49 @@ def generate_easyeda_butterfly_lpf(payload: Dict[str, Any]) -> str:
 
 
 
+def _prompt_board_width(design: Dict) -> float:
+  """Ask for a board width. Enter = the straight-line (maximum optimal) width. Narrower
+  widths meander the inductor lines; wider widths extend the feeder lines."""
+  limits = compute_board_width_limits(design)
+  lo, hi = limits["min_width_mm"], limits["max_width_mm"]
+  gap = limits["unrealisable_width_range_mm"]
+
+  # Meandered widths: [lo, top of meandered range], rounded inwards to 0.01 mm so any
+  # displayed value is accepted. Straight lines: exactly `hi`.
+  m_lo = math.ceil(lo * 100.0 - 1e-6) / 100.0
+  m_hi = math.floor((gap[0] if gap else hi) * 100.0 + 1e-6) / 100.0
+  has_meander = hi - lo >= 0.05 and m_lo <= m_hi
+
+  print(f"Board height is {DEFAULT_BOARD_HEIGHT_MM:.2f} mm. Allowed board width:")
+  if has_meander:
+    print(f"  {m_lo:.2f} to {m_hi:.2f} mm  (inductor lines meandered to fit)")
+  else:
+    print("  (the inductor lines are too short to meander, so no narrower board is possible)")
+  print(f"  {hi:.2f} mm              (inductor lines straight)")
+  print(f"  above {hi:.2f} mm        (inductor lines straight, feeder lines extended)")
+  if has_meander and gap:
+    print(f"  (widths between {m_hi:.2f} and {hi:.2f} mm would need a meander too small to draw)")
+
+  while True:
+    raw = input(f"Enter board width in mm [Enter = {hi:.2f}]: ").strip()
+    if raw == "":
+      return hi
+    try:
+      width = float(raw)
+    except ValueError:
+      print("  Please enter a number.")
+      continue
+    if width >= hi - BOARD_WIDTH_TOL_MM:
+      return max(width, hi)
+    if has_meander and m_lo - 1e-9 <= width <= m_hi + 1e-9:
+      return width
+    options = f"{m_lo:.2f}-{m_hi:.2f} mm or " if has_meander else ""
+    print(f"  Width must be {options}{hi:.2f} mm or more.")
+
+
 if __name__ == "__main__":
   try:
-    fc_input = float(input("Enter cutoff frequency Fc in MHz (900 - 4000): ").strip())
+    fc_input = float(input(f"Enter cutoff frequency Fc in MHz ({FC_MIN_MHZ:g} - {FC_MAX_MHZ:g}): ").strip())
     order_input = int(input("Enter filter order (3 or 5): ").strip())
     mask_str = input("Solder mask over filter? (on / off): ").strip().lower()
     if mask_str not in ("on", "off"):
@@ -987,15 +1400,13 @@ if __name__ == "__main__":
         solder_mask=(mask_str == "on"),
     )
     print_report(design)
-    pcb = generate_easyeda_butterfly_lpf(design)
-    # BBox width = board length + 62 units of margin (see generator).
-    board_len_mm = (json.loads(pcb)["BBox"]["width"] - 62.0) * 0.254
-    note = "" if abs(board_len_mm - 50.0) < 0.05 else " (extended from 50 mm to fit the filter)"
-    print(f"Board length: {board_len_mm:.1f} mm{note}")
-    out_name = f"PCB_butterfly_stub_lpf_{fc_input:g}MHz_Order{order_input}_mask_{mask_str}_jlc7628.json"
+    board_width = _prompt_board_width(design)
+    pcb = generate_easyeda_butterfly_lpf(design, board_width_mm=board_width)
+    out_name = f"{fc_input:g}MHz_Ord{order_input}_mask_{mask_str}_{board_width:.1f}mm_butterfly_stub_lpf.json"
     with open(out_name, "w") as f:
       f.write(pcb)
-    print(f"pcb file for JLC04161H-7628: {out_name}")
+    print(f"Board: {board_width:.2f} mm x {DEFAULT_BOARD_HEIGHT_MM:.2f} mm")
+    print(f"pcb file: {out_name}")
   except ValueError as err:
     print(f"Input Error: {err}")
   except OSError as err:
