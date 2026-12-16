@@ -55,8 +55,8 @@ MEANDER_RUN_SPACING_H = 6.0             # edge-to-edge spacing between parallel 
 MEANDER_STUB_CLEAR_H = 4.0              # stub-wing edge to meander edge, in substrate heights
 MEANDER_RAIL_CLEAR_MM = 1.0             # meander tip to edge ground rail
 MEANDER_MIN_AMPLITUDE_MM = 0.3          # smallest meander run length worth drawing
-MEANDER_COUPLING_KL = 0.0195            # L12/L11 for 0.115-0.15 mm lines at 6h spacing (2-D field solve)
-MEANDER_BEND_CAL = 1.35                 # x Hammerstad bend length; fitted to Qucs (MCORN) meander runs
+MEANDER_COUPLING_KL = 0.0127            # effective L12/L11 fitted to 3-D openEMS meander runs
+MEANDER_BEND_SHORTENING_H = 0.48        # electrical shortening per 90-deg bend, in substrate heights (~0.101 mm)
 
 # Qucs calibration (fitted to tuned Qucs results, Fc = 1, 2, 4 GHz, order 3)
 # Stub capacitance factor replaces the old fixed 0.72. Qucs-implied value
@@ -297,12 +297,7 @@ def _meander_rules(design: Dict, board_height_mm: float) -> MeanderRules:
   stackup = StackupParams()
   ms = design["microstrip"]
   w = ms["Inductor_Trace_Width_mm"]
-  z_hi = ms["Inductor_Z_hi_Ohm"]
-  er_eff = ms["Inductor_Er_eff"]
   h = stackup.h_mm
-  # Hammerstad right-angle bend excess capacitance (w/h < 1), pF
-  cb_pf = ((10.35 * stackup.er + 2.5) * (w / h) + (2.6 * stackup.er + 5.64)) * (w * 1e-3)
-  c_line_pf_per_mm = math.sqrt(er_eff) / (z_hi * C0_MM_S) * 1e12
   rail_inner_mm = board_height_mm / 2.0 - RAIL_WIDTH_MM
   return MeanderRules(
       w=w,
@@ -310,7 +305,7 @@ def _meander_rules(design: Dict, board_height_mm: float) -> MeanderRules:
       clear=MEANDER_STUB_CLEAR_H * h + w / 2.0,
       a_max=rail_inner_mm - MEANDER_RAIL_CLEAR_MM - w / 2.0,
       a_min=MEANDER_MIN_AMPLITUDE_MM,
-      bend_mm=MEANDER_BEND_CAL * cb_pf / c_line_pf_per_mm,
+      bend_mm=MEANDER_BEND_SHORTENING_H * h,
       k_l=MEANDER_COUPLING_KL,
   )
 
@@ -338,7 +333,7 @@ def _solve_meander(
     A = (ell - d) / (2.0 * K)
     for _ in range(20):
       overlap = A if K == 1 else 2.0 * A * (K - 1)
-      target = ell - (2 * K + 2) * r.bend_mm + 2.0 * r.k_l * overlap
+      target = ell + (2 * K + 2) * r.bend_mm + 2.0 * r.k_l * overlap
       a_new = (target - d) / (2.0 * K)
       if abs(a_new - A) < 1e-10:
         A = a_new
@@ -947,13 +942,14 @@ def generate_easyeda_butterfly_lpf(
     # 3. Build Butterfly Stubs & Series Inductors on Layer 1 (TopLayer)
     # -------------------------------------------------------------------------
     max_r_out_u = 0.0
-    for sx in stub_positions_x:
-        half_pad = 0.866
+    stubs = [el for el in elements if "Butterfly Stub" in el["element"]]
+    for sx, stub_el in zip(stub_positions_x, stubs):
+        half_pad = stub_el["r_in_mm"] * MM_TO_UNIT
         shapes.append(
-            f"SOLIDREGION~1~RF_IN~M {fmt(sx - half_pad)} {-half_pad} "
-            f"L {fmt(sx + half_pad)} {-half_pad} "
-            f"L {fmt(sx + half_pad)} {half_pad} "
-            f"L {fmt(sx - half_pad)} {half_pad} Z~solid~{next_gid()}~~~~0"
+            f"SOLIDREGION~1~RF_IN~M {fmt(sx - half_pad)} {fmt(-half_pad)} "
+            f"L {fmt(sx + half_pad)} {fmt(-half_pad)} "
+            f"L {fmt(sx + half_pad)} {fmt(half_pad)} "
+            f"L {fmt(sx - half_pad)} {fmt(half_pad)} Z~solid~{next_gid()}~~~~0"
         )
 
     stub_idx = 0
@@ -1149,10 +1145,10 @@ def generate_easyeda_butterfly_lpf(
 
     font_h = 8.0
     approx_text_w = len(label_text) * 6.2
-    text_x = approx_text_w / 2.0
+    text_x = -approx_text_w / 2.0
     text_y = font_h / 2.0
     shapes.append(
-        f"TEXT~L~{fmt(text_x)}~{fmt(text_y)}~1~0~1~4~~{fmt(font_h)}~{label_text}~~~{next_gid()}~~0~pinpart"
+        f"TEXT~L~{fmt(text_x)}~{fmt(text_y)}~1~0~1~4~~{fmt(font_h)}~{label_text}~~~{next_gid()}~~1~pinpart"
     )
 
     # 10. Board Outline (Layer 10) with Edge-Launch SMA Notches
