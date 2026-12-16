@@ -173,12 +173,20 @@ Values are stored at full precision and rounded only when printed.
 `generate_easyeda_butterfly_lpf` accepts a width of at least `min_board_width_mm`. A larger `board_height_mm` is also accepted (smaller is rejected): the edge ground rails and via rows move outward and meanders gain room.
 
 ## QUCS sim 
+
+2GHz 3rd order low pass filter
+
 <img src="2GHz_LPF_sim.png" width="800px" />
 
 ## openEMS FDTD simulation on a sample board
+
+2.3GHz 5th order low pass filter
+
 <img src="lpf_openems_2300MHz_vias.png" width="800px" />
 
 ## 3d rendered pcb sample
+
+2.3GHz 5th order low pass filter
 
 <img src="2.3GHz_lpf_pcb_render.png" width="400px" />
 
