@@ -22,7 +22,7 @@ Takes four inputs: cutoff frequency, filter order, solder mask on/off, and board
 - Chebyshev prototype with selectable order **3, or 5**, (order 7 is disabled) (0.1 dB passband ripple by default).
 - Shunt capacitors realised as **butterfly stubs** (two radial sectors per node); series inductors realised as short high-impedance lines.
 - Parasitic shunt capacitance of the inductor lines is removed from the adjacent stubs.
-- Stub radius solved with a radial-line (Bessel) model, calibrated to Qucs results.
+- Stub radius solved with a radial-line (Bessel) model, initially calibrated to Qucs results and later adjusted based on Open EMS FDTD simulation.
 - Automatic inductor-trace narrowing (0.150 mm down to 0.115 mm) (order 7 disabled) when the stackup can't give enough line impedance.
 - **Board width control:** the tool reports the minimum and maximum board width for a design, and you choose any width from the minimum upward.
   - Below the straight-line width, the inductor lines are **meandered** just enough to fit.
