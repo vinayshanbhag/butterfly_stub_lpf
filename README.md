@@ -179,8 +179,20 @@ Values are stored at full precision and rounded only when printed.
 <img src="2GHz_LPF_sim.png" width="800px" />
 
 ## openEMS FDTD simulation on a sample board
+```
+usage: openems_easyeda_lpf.py [-h] --json JSON --fc FC [--fmax FMAX] [--res-max RES_MAX]
+                              [--end-criteria END_CRITERIA] [--sim-dir SIM_DIR] [--dry-run]
+                              [--post-only] [--no-show]
+```
+### Features
 
-2.3GHz 5th order low pass filter
+- **EasyEDA JSON Geometry Parser (`parse_easyeda_json`):** Reads Layer 1 RF polygons (butterfly radial stubs) and tracks (straight/meandered inductors and 50 Ω feed lines), Layer 1 edge ground rails, stitching vias, SMA center coordinates, and Layer 7 solder mask openings to automatically detect solder mask state.
+- **3D FDTD Model Builder (`build_simulation`):** Constructs the 3D microstrip stackup (`h = 0.2104 mm`, ε<sub>r</sub> = 4.4, tan δ = 0.018), conditional solder mask layer (`25 µm`, ε<sub>r</sub> = 3.8), continuous Layer 2 ground plane, edge ground rails, and stitching vias inside a graded mesh (`min_w / 4.0` across traces, `0.35 mm` max step) with `PML_8` boundaries on port axes.
+- **MSL Port Excitation & De-embedding:** Extends 50 Ω feed lines into the `PML_8` boundaries and places two `MSLPort` excitations with `FeedShift` and `MeasPlaneShift` calibrated outside the PML zone to extract S<sub>11</sub> and S<sub>21</sub> from `10 MHz` to 2.2 × F<sub>c</sub>.
+- **Field Dump & Visualization (`plot_results`):** Records a frequency-domain electric field slice (`Ef_Fc.h5`) at mid-substrate (`z = h/2`) at F<sub>c</sub>, saves S-parameter archives (`sparam_results.npz`), and plots |S<sub>21</sub>|, |S<sub>11</sub>|, and the |E<sub>z</sub>| field distribution overlaid with the cyan PCB copper outline.
+- **CLI Controls (`main`):** Supports `--dry-run` (geometry/mesh inspection via `AppCSXCAD`), `--post-only` (re-plotting saved results), `--no-show` (headless PNG export), and overrides for `--fmax`, `--res-max`, `--end-criteria`, and `--sim-dir`.
+
+Sample output from a 3D openEMS FDTD simulation on 2.3GHz 5th order low pass filter PCB (json) generated using butterfly_lpf.py
 
 <img src="lpf_openems_2300MHz_vias.png" width="800px" />
 
