@@ -40,11 +40,13 @@ SUPPORTED_ORDERS = (3, 5)
 # ---------------------------------------------------------------------------
 UNIT_MM = 0.254
 SMA_TO_EDGE_U = 16.425                  # SMA centre -> board end
-SMA_CUTOUT_END_U = 13.4647              # SMA centre -> end of L2 launch cutout / ground fingers
+SMA_CUTOUT_END_U = 4.4412               # SMA centre -> end of L2 launch cutout (3.5 mm pad)
+SMA_GND_END_U = 9.5                     # SMA centre -> inner end of L1 SMA ground pads / CPW pour
 RAIL_WIDTH_U = 8.0                      # edge ground rail width
 SMA_TO_EDGE_MM = SMA_TO_EDGE_U * UNIT_MM
 SMA_CUTOUT_END_MM = SMA_CUTOUT_END_U * UNIT_MM
-STUB_KEEPOUT_MM = 1.0                   # end-stub wing must stay this far past the cutout end
+SMA_GND_END_MM = SMA_GND_END_U * UNIT_MM
+STUB_KEEPOUT_MM = 2.5                   # end-stub wing clearance past L1 SMA ground pads
 DEFAULT_BOARD_HEIGHT_MM = 22.86
 MIN_BOARD_HEIGHT_MM = 22.86             # connector via rows need at least this height
 RAIL_WIDTH_MM = RAIL_WIDTH_U * UNIT_MM
@@ -434,9 +436,10 @@ def _layout_limits(design: Dict, board_height_mm: float) -> Dict:
   inds = [e for e in els if "length_mm" in e]
   rules = _meander_rules(design, board_height_mm)
 
+  launch_end_mm = max(SMA_CUTOUT_END_MM, SMA_GND_END_MM)
   feeder = (
-      SMA_CUTOUT_END_MM + STUB_KEEPOUT_MM + _stub_half_chord(stubs[0]),
-      SMA_CUTOUT_END_MM + STUB_KEEPOUT_MM + _stub_half_chord(stubs[-1]),
+      launch_end_mm + STUB_KEEPOUT_MM + _stub_half_chord(stubs[0]),
+      launch_end_mm + STUB_KEEPOUT_MM + _stub_half_chord(stubs[-1]),
   )
   fixed = 2.0 * SMA_TO_EDGE_MM + feeder[0] + feeder[1]
 
@@ -994,13 +997,8 @@ def generate_easyeda_butterfly_lpf(
         pts_str = " ".join(f"{fmt(x)} {fmt(y)}" for x, y in pts_u)
         shapes.append(f"TRACK~{fmt(w)}~1~RF_IN~{pts_str}~{next_gid()}~0")
 
-    # 4. 50-Ohm Launch Tracks & Impedance-Matching Tapers (Layer 1)
+    # 4. 50-Ohm Launch Tracks (Layer 1, direct connection to 3.5 x 1.0 mm SMA pad)
     # -------------------------------------------------------------------------
-    t_l_x1 = sma_x_left + 9.4332
-    t_l_x2 = min(t_l_x1 + 7.5591, x_first_stub - 0.866)
-    t_r_x1 = sma_x_right - 9.4332
-    t_r_x2 = max(t_r_x1 - 7.5591, x_last_stub + 0.866)
-
     shapes.append(
         f"TRACK~{fmt(w_50)}~1~RF_IN~{fmt(sma_x_left)} 0 {fmt(x_first_stub)} 0~{next_gid()}~0"
     )
@@ -1008,23 +1006,11 @@ def generate_easyeda_butterfly_lpf(
         f"TRACK~{fmt(w_50)}~1~RF_IN~{fmt(x_last_stub)} 0 {fmt(sma_x_right)} 0~{next_gid()}~0"
     )
 
-    if t_l_x2 > t_l_x1 + 0.5:
-        shapes.append(
-            f"SOLIDREGION~1~RF_IN~M {fmt(t_l_x1)} 3.5276 L {fmt(t_l_x2)} 0.5039 "
-            f"L {fmt(t_l_x2)} -0.5039 L {fmt(t_l_x1)} -3.5276 Z~solid~{next_gid()}~~~~0"
-        )
-
-    if t_r_x2 < t_r_x1 - 0.5:
-        shapes.append(
-            f"SOLIDREGION~1~RF_IN~M {fmt(t_r_x1)} -3.5276 L {fmt(t_r_x2)} -0.5039 "
-            f"L {fmt(t_r_x2)} 0.5039 L {fmt(t_r_x1)} 3.5276 Z~solid~{next_gid()}~~~~0"
-        )
-
     # 5. Conditional Top Solder Mask Opening Over Filter Elements & Feeder Traces
     # -------------------------------------------------------------------------
     if not solder_mask_on:
-        sm_rf_x1 = sma_x_left + 9.4488
-        sm_rf_x2 = sma_x_right - 9.4488
+        sm_rf_x1 = sma_x_left + 4.6931
+        sm_rf_x2 = sma_x_right - 4.6931
         sm_rf_y = max(max_r_out_u, layout["meander_y_max_mm"] * MM_TO_UNIT) + 1.5
         sm_rf_y = max(sm_rf_y, 6.0)
         shapes.append(
@@ -1036,18 +1022,18 @@ def generate_easyeda_butterfly_lpf(
 
     # 6. Copper Planes: Layer 2 (Inner1, ID 21), Layer 3 (Inner2, ID 22), & Layer 4 (BottomLayer, ID 2)
     # -------------------------------------------------------------------------
-    cut_l_x1 = sma_x_left - 9.4644
-    cut_l_x2 = sma_x_left + 13.4647
+    cut_l_x1 = sma_x_left - 10.4249
+    cut_l_x2 = sma_x_left + 4.4412
     shapes.append(
-        f"SOLIDREGION~21~~M {fmt(cut_l_x1)} 7.559 L {fmt(cut_l_x2)} 7.559 "
-        f"L {fmt(cut_l_x2)} -7.559 L {fmt(cut_l_x1)} -7.559 Z~cutout~{next_gid()}~~~~0"
+        f"SOLIDREGION~21~~M {fmt(cut_l_x1)} 5.5433 L {fmt(cut_l_x2)} 5.5433 "
+        f"L {fmt(cut_l_x2)} -5.5433 L {fmt(cut_l_x1)} -5.5433 Z~cutout~{next_gid()}~~~~0"
     )
 
-    cut_r_x1 = sma_x_right - 13.4647
-    cut_r_x2 = sma_x_right + 9.4644
+    cut_r_x1 = sma_x_right - 4.4412
+    cut_r_x2 = sma_x_right + 10.4249
     shapes.append(
-        f"SOLIDREGION~21~~M {fmt(cut_r_x1)} 7.559 L {fmt(cut_r_x2)} 7.559 "
-        f"L {fmt(cut_r_x2)} -7.559 L {fmt(cut_r_x1)} -7.559 Z~cutout~{next_gid()}~~~~0"
+        f"SOLIDREGION~21~~M {fmt(cut_r_x1)} 5.5433 L {fmt(cut_r_x2)} 5.5433 "
+        f"L {fmt(cut_r_x2)} -5.5433 L {fmt(cut_r_x1)} -5.5433 Z~cutout~{next_gid()}~~~~0"
     )
 
     gx1, gx2 = board_x_left - 1.575, board_x_right + 1.575
@@ -1074,11 +1060,11 @@ def generate_easyeda_butterfly_lpf(
     # -------------------------------------------------------------------------
     cpw_inner_l = sma_x_left + 9.5
     cpw_outer_l = board_x_left
-    cpw_pad_l = sma_x_left + 13.4647
+    cpw_step_l = sma_x_left + 9.4805
 
     cpw_inner_r = sma_x_right - 9.5
     cpw_outer_r = board_x_right
-    cpw_pad_r = sma_x_right - 13.4647
+    cpw_step_r = sma_x_right - 9.4805
 
     yt, yb = fmt(board_y_half), fmt(-board_y_half)
     yrt, yrb = fmt(rail_y), fmt(-rail_y)
@@ -1093,25 +1079,25 @@ def generate_easyeda_butterfly_lpf(
     )
 
     shapes.append(
-        f"COPPERAREA~1~1~GND~M {fmt(cpw_inner_l)} -5.5433 L {fmt(cpw_outer_l)} -5.5433 "
-        f"L {fmt(cpw_outer_l)} {yb} L {fmt(cpw_inner_l)} {yb} L {fmt(cpw_inner_l)} -9.3228 "
-        f"L {fmt(cpw_pad_l)} -9.3228 L {fmt(cpw_pad_l)} -3.7795 Z~0.5~solid~{next_gid()}~spoke~none~~0~{next_gid()}~2~1~2~1~yes~0"
+        f"COPPERAREA~1~1~GND~M {fmt(cpw_outer_l)} -5.5433 L {fmt(cpw_outer_l)} {yb} "
+        f"L {fmt(cpw_inner_l)} {yb} L {fmt(cpw_inner_l)} -9.3228 L {fmt(cpw_step_l)} -9.3228 "
+        f"L {fmt(cpw_step_l)} -5.5433 L {fmt(cpw_outer_l)} -5.5433 Z~0.5~solid~{next_gid()}~direct~none~~0~{next_gid()}~2~1~2~1~yes~0"
     )
     shapes.append(
         f"COPPERAREA~1~1~GND~M {fmt(cpw_outer_l)} {yt} L {fmt(cpw_outer_l)} 5.5433 "
-        f"L {fmt(cpw_inner_l)} 5.5433 L {fmt(cpw_pad_l)} 3.7795 L {fmt(cpw_pad_l)} 9.3228 "
-        f"L {fmt(cpw_inner_l)} 9.3228 L {fmt(cpw_inner_l)} {yt} Z~0.5~solid~{next_gid()}~spoke~none~~0~{next_gid()}~3~1~2~1~yes~0"
+        f"L {fmt(cpw_step_l)} 5.5433 L {fmt(cpw_step_l)} 9.3228 L {fmt(cpw_inner_l)} 9.3228 "
+        f"L {fmt(cpw_inner_l)} {yt} L {fmt(cpw_outer_l)} {yt} Z~0.5~solid~{next_gid()}~direct~none~~0~{next_gid()}~3~1~2~1~yes~0"
     )
 
     shapes.append(
         f"COPPERAREA~1~1~GND~M {fmt(cpw_inner_r)} {yt} L {fmt(cpw_inner_r)} 9.3228 "
-        f"L {fmt(cpw_pad_r)} 9.3228 L {fmt(cpw_pad_r)} 3.7795 L {fmt(cpw_inner_r)} 5.5433 "
-        f"L {fmt(cpw_outer_r)} 5.5433 L {fmt(cpw_outer_r)} {yt} Z~0.5~solid~{next_gid()}~spoke~none~~0~{next_gid()}~4~1~2~1~yes~0"
+        f"L {fmt(cpw_step_r)} 9.3228 L {fmt(cpw_step_r)} 5.5433 L {fmt(cpw_outer_r)} 5.5433 "
+        f"L {fmt(cpw_outer_r)} {yt} L {fmt(cpw_inner_r)} {yt} Z~0.5~solid~{next_gid()}~direct~none~~0~{next_gid()}~4~1~2~1~yes~0"
     )
     shapes.append(
         f"COPPERAREA~1~1~GND~M {fmt(cpw_outer_r)} {yb} L {fmt(cpw_outer_r)} -5.5433 "
-        f"L {fmt(cpw_inner_r)} -5.5433 L {fmt(cpw_pad_r)} -3.7795 L {fmt(cpw_pad_r)} -9.3228 "
-        f"L {fmt(cpw_inner_r)} -9.3228 L {fmt(cpw_inner_r)} {yb} Z~0.5~solid~{next_gid()}~spoke~none~~0~{next_gid()}~5~1~2~1~yes~0"
+        f"L {fmt(cpw_step_r)} -5.5433 L {fmt(cpw_step_r)} -9.3228 L {fmt(cpw_inner_r)} -9.3228 "
+        f"L {fmt(cpw_inner_r)} {yb} L {fmt(cpw_outer_r)} {yb} Z~0.5~solid~{next_gid()}~direct~none~~0~{next_gid()}~5~1~2~1~yes~0"
     )
 
     # 8. Solder Mask Pullback Windows Over Edge Ground Rails (Top Layer 7 & Bottom Layer 8)
@@ -1144,8 +1130,8 @@ def generate_easyeda_butterfly_lpf(
     label_text = f"LPF{int(order)} {fc_str} {z0_str}"
 
     font_h = 8.0
-    approx_text_w = len(label_text) * 6.2
-    text_x = -approx_text_w / 2.0
+    approx_text_w = len(label_text) * 7.05
+    text_x = approx_text_w / 2.0
     text_y = font_h / 2.0
     shapes.append(
         f"TEXT~L~{fmt(text_x)}~{fmt(text_y)}~1~0~1~4~~{fmt(font_h)}~{label_text}~~~{next_gid()}~~1~pinpart"
@@ -1199,17 +1185,13 @@ def generate_easyeda_butterfly_lpf(
         via_coords.append((vx, board_y_half - 4.0))
 
     for base_x, sign in ((sma_x_left, 1.0), (sma_x_right, -1.0)):
-        for dx in (-13.0, -8.0, -3.0, 2.0, 7.0):
+        for dx in (-5.1336, -0.1336, 4.8664):
             x_pos = base_x + sign * dx
-            for y_pos in (-21.0, 21.0):
+            for y_pos in (-13.3543, 13.3543):
                 via_coords.append((x_pos, y_pos))
-        for dx in (-8.0, -3.0, 2.0, 7.0):
+        for dx in (-5.0, 0.0, 5.0):
             x_pos = base_x + sign * dx
-            for y_pos in (-16.0, 16.0):
-                via_coords.append((x_pos, y_pos))
-        for dx in (-13.0, -3.0, 7.0):
-            x_pos = base_x + sign * dx
-            for y_pos in (-31.0, 31.0):
+            for y_pos in (-6.8894, 6.8894):
                 via_coords.append((x_pos, y_pos))
 
     for vx, vy in via_coords:
@@ -1221,8 +1203,9 @@ def generate_easyeda_butterfly_lpf(
         rot = "180" if is_left else "0"
         s = -1.0 if is_left else 1.0
 
-        p_x1 = center_x - s * 9.4488
-        p_x2 = center_x + s * 9.4488
+        pad_cx = center_x + s * 2.4091
+        p_x1 = pad_cx - s * 6.88975
+        p_x2 = pad_cx + s * 6.88975
         g_x1 = center_x - s * 9.4486
         g_x2 = center_x + s * 9.4490
 
@@ -1240,8 +1223,8 @@ def generate_easyeda_butterfly_lpf(
             f"{fmt(g_x1)} 7.6763 {fmt(g_x2)} 7.6763 {fmt(g_x2)} 12.4007 {fmt(g_x1)} 12.4007~{rot}~{next_gid()}~0~~Y~0~0~0.2~{fmt(center_x)},10.04",
             f"PAD~RECT~{fmt(center_x)}~-10.039~18.8976~4.7244~1~GND~2~0~"
             f"{fmt(g_x1)} -12.4017 {fmt(g_x2)} -12.4017 {fmt(g_x2)} -7.6773 {fmt(g_x1)} -7.6773~{rot}~{next_gid()}~0~~Y~0~0~0.2~{fmt(center_x)},-10.04",
-            f"PAD~RECT~{fmt(center_x)}~0~18.8976~7.0866~1~RF_IN~1~0~"
-            f"{fmt(p_x1)} -3.5433 {fmt(p_x2)} -3.5433 {fmt(p_x2)} 3.5433 {fmt(p_x1)} 3.5433~{rot}~{next_gid()}~0~~Y~0~0~0.2~{fmt(center_x)},0",
+            f"PAD~RECT~{fmt(pad_cx)}~0~13.7795~3.937~1~RF_IN~1~0~"
+            f"{fmt(p_x1)} -1.9685 {fmt(p_x2)} -1.9685 {fmt(p_x2)} 1.9685 {fmt(p_x1)} 1.9685~{rot}~{next_gid()}~0~~Y~0~0~0.2~{fmt(pad_cx)},0",
             f"TRACK~1~12~~{fmt(center_x + s * 16.5354)} {-s * 12.5984} {fmt(center_x + s * 10.5354)} {-s * 12.5984} "
             f"{fmt(center_x + s * 10.5354)} {s * 12.6965}~{next_gid()}~0",
             f"TRACK~1~12~~{fmt(center_x + s * 16.5354)} {-s * 12.5984} {fmt(center_x + s * 16.5354)} {s * 12.9921}~{next_gid()}~0",

@@ -17,6 +17,7 @@ import argparse
 import json
 import math
 import os
+import sys
 import re
 import tempfile
 from typing import Dict, List, Tuple
@@ -31,6 +32,13 @@ TAND_SUB = 0.018
 MASK_T = 0.025          # LPI solder mask thickness (mm)
 ER_MASK = 3.80
 TAND_MASK = 0.020
+H_CORE = 1.065          # L2 -> L3 core thickness (mm)
+
+# Standard 50-ohm PTFE Edge-Launch SMA Coax Dimensions (mm)
+COAX_R_IN = 0.635       # 1.27 mm center pin diameter (50 mil)
+COAX_R_OUT = 2.05       # 4.10 mm PTFE outer diameter (Z0 = 50.2 ohm for er=2.1)
+COAX_WALL = 0.45        # outer brass shield wall thickness
+ER_PTFE = 2.10
 
 
 def _parse_svg_path_mm(path_d: str) -> List[Tuple[float, float]]:
@@ -52,143 +60,356 @@ def _parse_svg_path_mm(path_d: str) -> List[Tuple[float, float]]:
     return pts
 
 
-def _track_boxes_mm(pts: List[Tuple[float, float]], w_mm: float) -> List[Tuple[float, float, float, float]]:
-    """Convert an axis-aligned polyline of width w_mm into overlapping rectangles (x0, y0, x1, y1)."""
-    boxes = []
+def _track_polys_mm(pts: List[Tuple[float, float]], w_mm: float) -> List[List[Tuple[float, float]]]:
+    polys: List[List[Tuple[float, float]]] = []
+    hw = w_mm / 2.0
     for (xa, ya), (xb, yb) in zip(pts[:-1], pts[1:]):
-        if abs(ya - yb) < 1e-6:
-            boxes.append((min(xa, xb) - w_mm / 2.0, ya - w_mm / 2.0, max(xa, xb) + w_mm / 2.0, ya + w_mm / 2.0))
-        elif abs(xa - xb) < 1e-6:
-            boxes.append((xa - w_mm / 2.0, min(ya, yb) - w_mm / 2.0, xa + w_mm / 2.0, max(ya, yb) + w_mm / 2.0))
-        else:
-            boxes.append((min(xa, xb) - w_mm / 2.0, min(ya, yb) - w_mm / 2.0,
-                          max(xa, xb) + w_mm / 2.0, max(ya, yb) + w_mm / 2.0))
-    return boxes
+        dx, dy = xb - xa, yb - ya
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 1e-9:
+            polys.append([(xa - hw, ya - hw), (xa + hw, ya - hw), (xa + hw, ya + hw), (xa - hw, ya + hw)])
+            continue
+        ux, uy = dx / seg_len, dy / seg_len
+        nx, ny = -uy * hw, ux * hw
+        ex, ey = ux * hw, uy * hw
+        polys.append([
+            (xa - ex + nx, ya - ey + ny), (xb + ex + nx, yb + ey + ny),
+            (xb + ex - nx, yb + ey - ny), (xa - ex - nx, ya - ey - ny),
+        ])
+    return polys
 
+def _pad_to_poly_mm(parts: List[str]) -> Tuple[str, str, List[Tuple[float, float]]]:
+    shape_type = parts[1]
+    cx, cy = float(parts[2]) * EASYEDA_U_MM, float(parts[3]) * EASYEDA_U_MM
+    w, h = float(parts[4]) * EASYEDA_U_MM, float(parts[5]) * EASYEDA_U_MM
+    layer, net = parts[6], parts[7]
+    rot_deg = float(parts[11]) if len(parts) > 11 and parts[11] else 0.0
+    pts_str = parts[10] if len(parts) > 10 else ""
+    if shape_type == "POLYGON" and pts_str.strip():
+        coords = [float(v) * EASYEDA_U_MM for v in pts_str.strip().split()]
+        return layer, net, [(coords[i], coords[i + 1]) for i in range(0, len(coords), 2)]
+    hw, hh = w / 2.0, h / 2.0
+    rad = math.radians(rot_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    pts = [(cx + x * ca - y * sa, cy + x * sa + y * ca) for x, y in [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]]
+    return layer, net, pts
 
 def parse_easyeda_json(json_path: str) -> Dict:
-    """Extract RF copper, ground planes, cutouts, solder mask state, vias, and SMA ports."""
     with open(json_path, "r") as f:
         doc = json.load(f)
-
-    shapes = doc.get("shape", [])
-
-    rf_polygons: List[List[Tuple[float, float]]] = []
-    rf_tracks: List[Tuple[List[Tuple[float, float]], float]] = []
-    l1_gnd_polygons: List[List[Tuple[float, float]]] = []
-    l2_cutouts: List[List[Tuple[float, float]]] = []
-    vias: List[Tuple[float, float, float]] = []
+    flat_shapes: List[str] = []
     sma_centers_x: List[float] = []
-    outline_xs: List[float] = []
-    outline_ys: List[float] = []
-    has_rf_mask_opening = False
-    w_50_mm = None
-
-    for item in shapes:
+    for item in doc.get("shape", []):
         if item.startswith("LIB~"):
             sub_shapes = item.split("#@$")
-            lib_hdr = sub_shapes[0].split("~")
-            sma_centers_x.append(float(lib_hdr[1]) * EASYEDA_U_MM)
-            continue
-
+            sma_centers_x.append(float(sub_shapes[0].split("~")[1]) * EASYEDA_U_MM)
+            flat_shapes.extend(sub_shapes[1:])
+        else:
+            flat_shapes.append(item)
+    rf_polygons, rf_tracks, l1_gnd_polygons, l3_gnd_polygons = [], [], [], []
+    l2_cutouts, mask_openings, vias, sma_signal_pads, sma_gnd_pads = [], [], [], [], []
+    outline_xs, outline_ys = [], []
+    has_rf_mask_opening, w_50_mm = False, None
+    for item in flat_shapes:
         parts = item.split("~")
         kind = parts[0]
-
         if kind == "SOLIDREGION":
-            layer = parts[1]
-            net = parts[2]
-            path_d = parts[3]
-            fill_type = parts[4]
+            layer, net, path_d, fill_type = parts[1], parts[2], parts[3], parts[4]
             pts = _parse_svg_path_mm(path_d)
-            if not pts:
-                continue
-            if layer == "1" and net == "RF_IN":
-                rf_polygons.append(pts)
-            elif layer == "21" and fill_type == "cutout":
-                l2_cutouts.append(pts)
+            if not pts: continue
+            if layer == "1" and net == "RF_IN": rf_polygons.append(pts)
+            elif layer == "1" and net == "GND": l1_gnd_polygons.append(pts)
+            elif layer == "21" and fill_type == "cutout": l2_cutouts.append(pts)
             elif layer == "7":
+                mask_openings.append(pts)
                 ys = [p[1] for p in pts]
-                if min(ys) < 0.0 and max(ys) > 0.0:
-                    has_rf_mask_opening = True
-
+                if min(ys) < 0.0 and max(ys) > 0.0: has_rf_mask_opening = True
         elif kind == "COPPERAREA":
-            layer = parts[2]
-            net = parts[3]
-            path_d = parts[4]
+            layer, net, path_d = parts[2], parts[3], parts[4]
             pts = _parse_svg_path_mm(path_d)
-            if layer == "1" and net == "GND" and pts:
-                l1_gnd_polygons.append(pts)
-
+            if not pts: continue
+            if layer == "1" and net == "GND": l1_gnd_polygons.append(pts)
+            elif layer == "2" and net == "GND": l3_gnd_polygons.append(pts)
+        elif kind == "PAD":
+            layer, net, pts = _pad_to_poly_mm(parts)
+            if not pts: continue
+            ys = [p[1] for p in pts]
+            is_center = (min(ys) < 0.0 and max(ys) > 0.0)
+            if net == "RF_IN" or (not net and is_center):
+                if layer in ("1", "11"):
+                    rf_polygons.append(pts)
+                    sma_signal_pads.append(pts)
+                if layer in ("2", "11"): l3_gnd_polygons.append(pts)
+            elif net == "GND" or (not net and not is_center):
+                if layer in ("1", "11"):
+                    l1_gnd_polygons.append(pts)
+                    sma_gnd_pads.append(pts)
+                if layer in ("2", "11"): l3_gnd_polygons.append(pts)
         elif kind == "TRACK":
             w_mm = float(parts[1]) * EASYEDA_U_MM
-            layer = parts[2]
-            net = parts[3]
+            layer, net = parts[2], parts[3]
             coords = [float(v) * EASYEDA_U_MM for v in parts[4].split()]
             pts = [(coords[i], coords[i + 1]) for i in range(0, len(coords), 2)]
             if layer == "1" and net == "RF_IN":
                 rf_tracks.append((pts, w_mm))
                 if len(pts) == 2 and abs(pts[0][1]) < 1e-6 and abs(pts[1][1]) < 1e-6:
-                    if w_50_mm is None or w_mm > w_50_mm:
-                        w_50_mm = w_mm
+                    if w_50_mm is None or w_mm > w_50_mm: w_50_mm = w_mm
             elif layer == "10":
                 for px, py in pts:
                     outline_xs.append(px)
                     outline_ys.append(py)
-
         elif kind == "VIA":
-            vx = float(parts[1]) * EASYEDA_U_MM
-            vy = float(parts[2]) * EASYEDA_U_MM
-            vdia = float(parts[3]) * EASYEDA_U_MM
-            vias.append((vx, vy, vdia))
-
+            vias.append((float(parts[1]) * EASYEDA_U_MM, float(parts[2]) * EASYEDA_U_MM, float(parts[3]) * EASYEDA_U_MM))
     if len(sma_centers_x) != 2:
-        raise ValueError(f"Expected 2 SMA footprints in JSON, found {len(sma_centers_x)}.")
+        raise ValueError(f"Expected 2 SMA footprints, found {len(sma_centers_x)}.")
     if w_50_mm is None:
-        raise ValueError("Could not determine 50-ohm feeder trace width from RF_IN tracks.")
-
+        raise ValueError("Could not determine 50-ohm feeder width.")
     sma_centers_x.sort()
-    rf_polygons = [
-        p for p in rf_polygons
-        if sma_centers_x[0] + 4.35 < (min(pt[0] for pt in p) + max(pt[0] for pt in p)) / 2.0 < sma_centers_x[1] - 4.35
-    ]
-    l1_gnd_polygons = [
-        p for p in l1_gnd_polygons if max(abs(pt[1]) for pt in p) > 9.0
-    ]
-    board_xmin = min(outline_xs) if outline_xs else sma_centers_x[0] - 4.17
-    board_xmax = max(outline_xs) if outline_xs else sma_centers_x[1] + 4.17
-    board_ymin = min(outline_ys) if outline_ys else -11.43
-    board_ymax = max(outline_ys) if outline_ys else 11.43
+    bx0 = min(outline_xs) if outline_xs else sma_centers_x[0] - 4.17
+    bx1 = max(outline_xs) if outline_xs else sma_centers_x[1] + 4.17
+    by0 = min(outline_ys) if outline_ys else -11.43
+    by1 = max(outline_ys) if outline_ys else 11.43
+    if len(sma_signal_pads) < 2:
+        sma_signal_pads = [
+            [(bx0, -0.90), (sma_centers_x[0] + 0.50, -0.90), (sma_centers_x[0] + 0.50, 0.90), (bx0, 0.90)],
+            [(sma_centers_x[1] - 0.50, -0.90), (bx1, -0.90), (bx1, 0.90), (sma_centers_x[1] - 0.50, 0.90)],
+        ]
+        rf_polygons.extend(sma_signal_pads)
+    sma_signal_pads.sort(key=lambda poly: sum(pt[0] for pt in poly) / len(poly))
+    filter_rf = [p for p in rf_polygons if sma_centers_x[0] + 4.35 < (min(pt[0] for pt in p) + max(pt[0] for pt in p)) / 2.0 < sma_centers_x[1] - 4.35]
+    def _clip_to_board(polys):
+        clipped = []
+        for poly in polys:
+            c = [(min(max(x, bx0), bx1), min(max(y, by0), by1)) for x, y in poly]
+            if (max(pt[0] for pt in c) - min(pt[0] for pt in c)) > 1e-4 and (max(pt[1] for pt in c) - min(pt[1] for pt in c)) > 1e-4:
+                clipped.append(c)
+        return clipped
 
+    l1_gnd_polygons = _clip_to_board(l1_gnd_polygons)
+    l3_gnd_polygons = _clip_to_board(l3_gnd_polygons)
+    edge_gnd = [p for p in l1_gnd_polygons if max(abs(pt[1]) for pt in p) > 9.0]
     return {
-        "sma_left_x": sma_centers_x[0],
-        "sma_right_x": sma_centers_x[1],
-        "board_bounds": (board_xmin, board_xmax, board_ymin, board_ymax),
-        "w_50_mm": w_50_mm,
-        "solder_mask_on": not has_rf_mask_opening,
-        "rf_polygons": rf_polygons,
-        "rf_tracks": rf_tracks,
-        "l1_gnd_polygons": l1_gnd_polygons,
-        "l2_cutouts": l2_cutouts,
-        "vias": vias,
+        "sma_left_x": sma_centers_x[0], "sma_right_x": sma_centers_x[1],
+        "board_bounds": (bx0, bx1, by0, by1), "w_50_mm": w_50_mm,
+        "solder_mask_on": not has_rf_mask_opening, "rf_polygons": filter_rf,
+        "all_rf_polygons": rf_polygons, "rf_tracks": rf_tracks,
+        "sma_signal_pads": sma_signal_pads, "sma_gnd_pads": sma_gnd_pads,
+        "l1_gnd_polygons": edge_gnd, "all_l1_gnd_polygons": l1_gnd_polygons,
+        "l3_gnd_polygons": l3_gnd_polygons, "l2_cutouts": l2_cutouts,
+        "mask_openings": mask_openings, "vias": vias,
     }
 
 
-def build_simulation(geom: Dict, fc_mhz: float, opts: Dict, sim_root: str) -> Dict:
+def _make_coax_port(fdtd, port_num: int, start_x: float, stop_x: float, z_coax: float, gnd_prop, mat_prop, excite: int = 0):
+    return fdtd.AddCoaxialPort(
+        port_num,
+        gnd_prop,
+        mat_prop,
+        [start_x, 0.0, z_coax],
+        [stop_x, 0.0, z_coax],
+        "x",
+        COAX_R_IN,
+        COAX_R_OUT,
+        COAX_R_OUT + COAX_WALL,
+        excite=excite,
+        priority=15,
+    )
+
+
+def _build_sma_simulation(geom: Dict, fc_hz: float, opts: Dict, sim_root: str) -> Dict:
     from CSXCAD import ContinuousStructure
     from openEMS import openEMS
     from openEMS.physical_constants import C0
 
-    fc_hz = fc_mhz * 1e6
     fmax = opts["fmax"]
-    res = min(C0 / (fmax * math.sqrt(ER_SUB)) / UNIT / 20.0, opts["res_max"])
+    res = 0.45
 
     bx0, bx1, by0, by1 = geom["board_bounds"]
     sma_l = geom["sma_left_x"]
     sma_r = geom["sma_right_x"]
     w50 = geom["w_50_mm"]
 
-    xmin = sma_l - 10.0
-    xmax = sma_r + 10.0
+    coax_len = 18.0
+    xmin = bx0 - coax_len
+    xmax = bx1 + coax_len
+    ymin = by0 - 3.5
+    ymax = by1 + 3.5
+    zmin = -(H_CORE + 2.8)
+    zmax = H_SUB + 3.8
+
+    os.makedirs(sim_root, exist_ok=True)
+    fdtd = openEMS(NrTS=int(1.4e5), EndCriteria=max(opts["end_criteria"], 5e-4))
+    fdtd.SetGaussExcite(fmax / 2.0, fmax / 2.0)
+    fdtd.SetBoundaryCond(["PML_8", "PML_8", "PML_8", "PML_8", "PML_8", "PML_8"])
+
+    csx = ContinuousStructure()
+    fdtd.SetCSX(csx)
+    mesh = csx.GetGrid()
+    mesh.SetDeltaUnit(UNIT)
+
+    pml_l = list(np.linspace(xmin, xmin + 8.0 * res, 9))
+    pml_r = list(np.linspace(xmax - 8.0 * res, xmax, 9))
+    p1_start_x = xmin + 14.0 * res
+    p1_stop_x = p1_start_x + 2.5
+    p2_start_x = xmax - 14.0 * res
+    p2_stop_x = p2_start_x - 2.5
+
+    xl = pml_l + [
+        p1_start_x, p1_stop_x, bx0 - 0.5, bx0,
+        sma_l - 1.5, sma_l, sma_l + 1.5,
+        sma_r - 1.5, sma_r, sma_r + 1.5,
+        bx1, bx1 + 0.5, p2_stop_x, p2_start_x,
+    ] + pml_r
+    yl = [
+        ymin, by0, -3.2, -COAX_R_OUT - COAX_WALL, -COAX_R_OUT, -1.45, -0.90,
+        -COAX_R_IN, -w50 / 2.0, 0.0, w50 / 2.0, COAX_R_IN,
+        0.90, 1.45, COAX_R_OUT, COAX_R_OUT + COAX_WALL, 3.2, by1, ymax,
+    ]
+
+    for pts, w_tr in geom["rf_tracks"]:
+        for (xa, ya), (xb, yb) in zip(pts[:-1], pts[1:]):
+            if abs(ya - yb) < 1e-6:
+                yl += [ya - w_tr / 2.0, ya, ya + w_tr / 2.0]
+                xl += [min(xa, xb) - w_tr / 2.0, max(xa, xb) + w_tr / 2.0]
+            else:
+                xl += [xa - w_tr / 2.0, xa, xa + w_tr / 2.0]
+                yl += [min(ya, yb) - w_tr / 2.0, max(ya, yb) + w_tr / 2.0]
+
+    for poly in geom["all_rf_polygons"]:
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        xl += [min(xs), max(xs)]
+        yl += [min(ys), max(ys)]
+
+    def clean_lines(lines: List[float], min_sep: float) -> np.ndarray:
+        arr = np.unique(np.round(np.asarray(lines, dtype=float), 5))
+        out = [arr[0]]
+        for v in arr[1:]:
+            if v - out[-1] >= min_sep:
+                out.append(v)
+        return np.array(out)
+
+    min_w = min(w for _, w in geom["rf_tracks"])
+    min_sep =  0.08
+    mesh.AddLine("x", clean_lines(xl, min_sep))
+    mesh.AddLine("y", clean_lines(yl, min_sep))
+
+    z_coax_grid = H_SUB + COAX_R_IN
+    zl = list(np.linspace(-H_CORE, 0.0, 4)) + list(np.linspace(0.0, H_SUB, 4)) + [
+        z_coax_grid - COAX_R_OUT,
+        z_coax_grid - COAX_R_IN,
+        z_coax_grid,
+        z_coax_grid + COAX_R_IN,
+        z_coax_grid + COAX_R_OUT,
+        z_coax_grid + COAX_R_OUT + COAX_WALL,
+        zmin,
+        zmax,
+    ]
+    mesh.AddLine("z", clean_lines(zl, 0.06))
+
+    kappa_sub = 2.0 * math.pi * fc_hz * 8.854187817e-12 * ER_SUB * TAND_SUB
+    sub = csx.AddMaterial("substrate", epsilon=ER_SUB, kappa=kappa_sub)
+    sub.AddBox([bx0, by0, -H_CORE], [bx1, by1, H_SUB], priority=1)
+
+    if geom["solder_mask_on"]:
+        kappa_mk = 2.0 * math.pi * fc_hz * 8.854187817e-12 * ER_MASK * TAND_MASK
+        mk = csx.AddMaterial("soldermask", epsilon=ER_MASK, kappa=kappa_mk)
+        mk.AddBox([sma_l + 2.2, by0, H_SUB], [sma_r - 2.2, by1, H_SUB + MASK_T], priority=2)
+
+    gnd = csx.AddMetal("GND")
+    gnd.AddBox([bx0, by0, 0.0], [bx1, by1, 0.0], priority=5)
+    gnd.AddBox([bx0, by0, -H_CORE], [bx1, by1, -H_CORE], priority=5)
+
+    air_cutout = csx.AddMaterial("L2_cutout", epsilon=ER_SUB, kappa=kappa_sub)
+    for poly in geom["l2_cutouts"]:
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        air_cutout.AddBox([min(xs), min(ys), -1e-4], [max(xs), max(ys), 1e-4], priority=15)
+
+    for poly in geom["all_l1_gnd_polygons"]:
+        coords = [[p[0] for p in poly], [p[1] for p in poly]]
+        gnd.AddPolygon(coords, "z", H_SUB, priority=10)
+
+    for vx, vy, vdia in geom["vias"]:
+        gnd.AddCylinder([vx, vy, -H_CORE], [vx, vy, H_SUB], vdia / 2.0, priority=10)
+
+    z_coax = H_SUB + COAX_R_IN
+    ptfe = csx.AddMaterial("PTFE", epsilon=ER_PTFE)
+    ptfe.AddCylinder([xmin, 0.0, z_coax], [bx0, 0.0, z_coax], COAX_R_OUT, priority=8)
+    ptfe.AddCylinder([bx1, 0.0, z_coax], [xmax, 0.0, z_coax], COAX_R_OUT, priority=8)
+
+    for poly in geom["l3_gnd_polygons"]:
+        gnd.AddPolygon([[p[0] for p in poly], [p[1] for p in poly]], "z", -H_CORE, priority=10)
+
+    gnd.AddCylindricalShell([xmin, 0.0, z_coax], [bx0, 0.0, z_coax], COAX_R_OUT + COAX_WALL / 2.0, COAX_WALL, priority=26)
+    gnd.AddCylindricalShell([bx1, 0.0, z_coax], [xmax, 0.0, z_coax], COAX_R_OUT + COAX_WALL / 2.0, COAX_WALL, priority=26)
+    for bx_edge, sgn in [(bx0, 1.0), (bx1, -1.0)]:
+        gnd.AddBox([bx_edge - 0.25 * sgn, -3.2, -H_CORE], [bx_edge + 0.25 * sgn, -1.45, H_SUB], priority=12)
+        gnd.AddBox([bx_edge - 0.25 * sgn, 1.45, -H_CORE], [bx_edge + 0.25 * sgn, 3.2, H_SUB], priority=12)
+
+    rf_metal = csx.AddMetal("RF_IN")
+    left_pad_x1 = max(p[0] for p in geom["sma_signal_pads"][0])
+    right_pad_x0 = min(p[0] for p in geom["sma_signal_pads"][-1])
+    rf_metal.AddCylinder([xmin, 0.0, z_coax], [bx0 + 2.8, 0.0, z_coax], COAX_R_IN, priority=28)
+    rf_metal.AddCylinder([bx1 - 2.8, 0.0, z_coax], [xmax, 0.0, z_coax], COAX_R_IN, priority=28)
+
+    for poly in geom["all_rf_polygons"]:
+        rf_metal.AddPolygon([[p[0] for p in poly], [p[1] for p in poly]], "z", H_SUB, priority=24)
+
+    for pts, w_tr in geom["rf_tracks"]:
+        for seg_poly in _track_polys_mm(pts, w_tr):
+            rf_metal.AddPolygon([[p[0] for p in seg_poly], [p[1] for p in seg_poly]], "z", H_SUB, priority=22)
+
+    mesh.SmoothMeshLines("all", res, 1.35)
+
+    port_pec = csx.AddMetal("COAX_PORT_PEC")
+    port1 = _make_coax_port(fdtd, 1, p1_start_x, p1_stop_x, z_coax, port_pec, ptfe, excite=1)
+    port2 = _make_coax_port(fdtd, 2, p2_start_x, p2_stop_x, z_coax, port_pec, ptfe, excite=0)
+
+    efield_dump = csx.AddDump("Ef_Fc", dump_type=10, file_type=1)
+    efield_dump.SetFrequency([fc_hz])
+    efield_dump.AddBox([bx0, by0, H_SUB * 0.5], [bx1, by1, H_SUB * 0.5])
+
+    if "--dump-3d" in sys.argv:
+        xlines = mesh.GetLines("x")
+        x0_3d = float(xlines[0]) if len(xlines) else bx0
+        x1_3d = float(xlines[-1]) if len(xlines) else bx1
+        ef3d_dump = csx.AddDump("Ef_3D", dump_type=10, file_type=1)
+        ef3d_dump.SetFrequency([fc_hz])
+        ef3d_dump.AddBox([x0_3d, by0, -1.065], [x1_3d, by1, 2.90])
+
+    geom_file = os.path.join(sim_root, "filter_geometry.xml")
+    csx.Write2XML(geom_file)
+
+    n_cells = len(mesh.GetLines("x")) * len(mesh.GetLines("y")) * len(mesh.GetLines("z"))
+    return {
+        "fdtd": fdtd,
+        "ports": (port1, port2),
+        "sim_root": sim_root,
+        "geom_file": geom_file,
+        "n_cells": n_cells,
+        "res": res,
+        "fc_hz": fc_hz,
+    }
+
+
+def build_simulation(geom: Dict, fc_mhz: float, opts: Dict, sim_root: str) -> Dict:
+    if opts.get("with_sma"):
+        return _build_sma_simulation(geom, fc_mhz * 1e6, opts, sim_root)
+    from CSXCAD import ContinuousStructure
+    from openEMS import openEMS
+    from openEMS.physical_constants import C0
+    fc_hz = fc_mhz * 1e6
+    fmax = opts["fmax"]
+    res = 0.45
+
+    bx0, bx1, by0, by1 = geom["board_bounds"]
+    sma_l = geom["sma_left_x"]
+    sma_r = geom["sma_right_x"]
+    w50 = geom["w_50_mm"]
+
+    xmin = sma_l - 3.0
+    xmax = sma_r + 3.0
     port_x_l = xmin
     port_x_r = xmax
     ymin = by0 - 2.0
@@ -196,7 +417,7 @@ def build_simulation(geom: Dict, fc_mhz: float, opts: Dict, sim_root: str) -> Di
     ztop = H_SUB + (MASK_T if geom["solder_mask_on"] else 0.0) + 5.0
 
     os.makedirs(sim_root, exist_ok=True)
-    fdtd = openEMS(NrTS=int(1.5e6), EndCriteria=opts["end_criteria"])
+    fdtd = openEMS(NrTS=int(2.5e5), EndCriteria=opts["end_criteria"])
     fdtd.SetGaussExcite(fmax / 2.0, fmax / 2.0)
     fdtd.SetBoundaryCond(["PML_8", "PML_8", "MUR", "MUR", "PEC", "MUR"])
 
@@ -232,7 +453,7 @@ def build_simulation(geom: Dict, fc_mhz: float, opts: Dict, sim_root: str) -> Di
         return np.array(out)
 
     min_w = min(w for _, w in geom["rf_tracks"])
-    min_sep = max(min_w / 4.0, 0.025)
+    min_sep = 0.045
     mesh.AddLine("x", clean_lines(xl, min_sep))
     mesh.AddLine("y", clean_lines(yl, min_sep))
 
@@ -263,41 +484,41 @@ def build_simulation(geom: Dict, fc_mhz: float, opts: Dict, sim_root: str) -> Di
 
     rf_metal = csx.AddMetal("RF_IN")
     for poly in geom["rf_polygons"]:
-        coords = [[p[0] for p in poly], [p[1] for p in poly]]
-        rf_metal.AddPolygon(coords, "z", H_SUB, priority=20)
+        rf_metal.AddPolygon([[p[0] for p in poly], [p[1] for p in poly]], "z", H_SUB, priority=20)
 
     for pts, w_tr in geom["rf_tracks"]:
-        for x0, y0, x1, y1 in _track_boxes_mm(pts, w_tr):
-            rf_metal.AddBox([x0, y0, H_SUB], [x1, y1, H_SUB], priority=20)
+        for seg_poly in _track_polys_mm(pts, w_tr):
+            rf_metal.AddPolygon([[p[0] for p in seg_poly], [p[1] for p in seg_poly]], "z", H_SUB, priority=20)
 
-    rf_metal.AddBox([xmin, -w50 / 2.0, H_SUB], [sma_l, w50 / 2.0, H_SUB], priority=20)
-    rf_metal.AddBox([sma_r, -w50 / 2.0, H_SUB], [xmax, w50 / 2.0, H_SUB], priority=20)
 
-    feed_shift = 9.0 * res
-    meas_shift = 12.5
-    port1 = fdtd.AddMSLPort(
-        1, rf_metal,
-        [xmin, -w50 / 2.0, H_SUB],
-        [sma_l + 3.5, w50 / 2.0, 0.0],
-        "x", "z",
-        excite=-1,
-        FeedShift=feed_shift,
-        MeasPlaneShift=meas_shift,
+    port1 = fdtd.AddLumpedPort(
+        1, 50.0,
+        [sma_l, 0.0, 0.0],
+        [sma_l, 0.0, H_SUB],
+        "z",
+        excite=1,
         priority=25,
     )
-    port2 = fdtd.AddMSLPort(
-        2, rf_metal,
-        [xmax, -w50 / 2.0, H_SUB],
-        [sma_r - 3.5, w50 / 2.0, 0.0],
-        "x", "z",
-        FeedShift=feed_shift,
-        MeasPlaneShift=meas_shift,
+    port2 = fdtd.AddLumpedPort(
+        2, 50.0,
+        [sma_r, 0.0, 0.0],
+        [sma_r, 0.0, H_SUB],
+        "z",
+        excite=0,
         priority=25,
     )
 
     efield_dump = csx.AddDump("Ef_Fc", dump_type=10, file_type=1)
     efield_dump.SetFrequency([fc_hz])
     efield_dump.AddBox([bx0, by0, H_SUB * 0.5], [bx1, by1, H_SUB * 0.5])
+
+    if "--dump-3d" in sys.argv:
+        xlines = mesh.GetLines("x")
+        x0_3d = float(xlines[0]) if len(xlines) else bx0
+        x1_3d = float(xlines[-1]) if len(xlines) else bx1
+        ef3d_dump = csx.AddDump("Ef_3D", dump_type=10, file_type=1)
+        ef3d_dump.SetFrequency([fc_hz])
+        ef3d_dump.AddBox([x0_3d, by0, -1.065], [x1_3d, by1, 2.90])
 
     mesh.SmoothMeshLines("all", res, 1.35)
     geom_file = os.path.join(sim_root, "filter_geometry.xml")
@@ -318,8 +539,7 @@ def build_simulation(geom: Dict, fc_mhz: float, opts: Dict, sim_root: str) -> Di
 # ----------------------------------------------------------------------------
 # Plotting S11, S21, and |Ez| Field Distribution at Fc
 # ----------------------------------------------------------------------------
-def plot_results(freqs: np.ndarray, s11: np.ndarray, s21: np.ndarray,
-                 geom: Dict, sim_root: str, fc_mhz: float, no_show: bool) -> None:
+def plot_results(freqs: np.ndarray, s11: np.ndarray, s21: np.ndarray, geom: Dict, sim_root: str, fc_mhz: float, no_show: bool, json_stem: str, out_dir: str) -> None:
     import h5py
     import matplotlib
     if no_show:
@@ -358,16 +578,19 @@ def plot_results(freqs: np.ndarray, s11: np.ndarray, s21: np.ndarray,
             x_mm = np.asarray(hf["Mesh"]["x"]) / UNIT
             y_mm = np.asarray(hf["Mesh"]["y"]) / UNIT
             ef_grp = hf["FieldData"]["FD"]
-            f_key = list(ef_grp.keys())[0]
-            ds = np.asarray(ef_grp[f_key])
-            if np.iscomplexobj(ds):
-                e_complex = ds
-            elif ds.dtype.names and "real" in ds.dtype.names:
-                e_complex = ds["real"] + 1j * ds["imag"]
-            elif ds.shape[-1] == 2:
-                e_complex = ds[..., 0] + 1j * ds[..., 1]
+            if "f0_real" in ef_grp and "f0_imag" in ef_grp:
+                e_complex = np.asarray(ef_grp["f0_real"]) + 1j * np.asarray(ef_grp["f0_imag"])
             else:
-                e_complex = ds
+                f_key = list(ef_grp.keys())[0]
+                ds = np.asarray(ef_grp[f_key])
+                if np.iscomplexobj(ds):
+                    e_complex = ds
+                elif ds.dtype.names and "real" in ds.dtype.names:
+                    e_complex = ds["real"] + 1j * ds["imag"]
+                elif ds.shape[-1] == 2:
+                    e_complex = ds[..., 0] + 1j * ds[..., 1]
+                else:
+                    e_complex = ds
 
             ez = np.squeeze(e_complex[2])
             if ez.shape == (len(x_mm), len(y_mm)):
@@ -396,7 +619,7 @@ def plot_results(freqs: np.ndarray, s11: np.ndarray, s21: np.ndarray,
     ax_f.set_ylabel("Y (mm)")
     ax_f.set_title(f"|Ez| Substrate Field Distribution at Fc = {fc_mhz:g} MHz (Copper Overlay in Cyan)", pad=12)
 
-    out_png = os.path.join(sim_root, f"lpf_openems_{fc_mhz:g}MHz.png")
+    out_png = os.path.join(os.path.dirname(csv_path) if "csv_path" in locals() else os.getcwd(), f"{json_stem}_openems_results.png")
     fig.savefig(out_png, dpi=180, bbox_inches="tight")
     print(f"Saved plot to: {out_png}")
     if not no_show:
@@ -413,7 +636,11 @@ def main() -> int:
     parser.add_argument("--sim-dir", default=None, help="Directory for openEMS files and output plot")
     parser.add_argument("--dry-run", action="store_true", help="Build geometry/mesh and print stats without running FDTD")
     parser.add_argument("--post-only", action="store_true", help="Re-plot existing simulation data without re-running")
+    parser.add_argument("--with-sma", action="store_true", help="Include 3D edge-launch SMA connectors, L2 cutouts, and L1 CPWG")
+    parser.add_argument("--dump-3d", action="store_true", help="Dump 3D E-field volume Ef_3D.h5 (Z = -1.065 to +2.90 mm) for vertical XZ/YZ slicing")
     parser.add_argument("--no-show", action="store_true", help="Save PNG without opening an interactive window")
+    launch_dir = os.getcwd()
+    launch_dir = os.getcwd()
     args = parser.parse_args()
 
     geom = parse_easyeda_json(args.json)
@@ -432,6 +659,7 @@ def main() -> int:
         "fmax": fmax_hz,
         "res_max": args.res_max,
         "end_criteria": args.end_criteria,
+        "with_sma": args.with_sma,
     }
 
     try:
@@ -449,18 +677,60 @@ def main() -> int:
 
     if not args.post_only:
         print("Running 3D openEMS FDTD simulation...")
-        sim["fdtd"].Run(sim_root, cleanup=False)
+        sim["fdtd"].Run(sim_root, cleanup=False, numThreads=0)
 
     freqs = np.linspace(0.01e9, fmax_hz, 801)
     p1, p2 = sim["ports"]
     p1.CalcPort(sim_root, freqs)
     p2.CalcPort(sim_root, freqs)
 
-    s11 = np.asarray(p1.uf_ref) / np.asarray(p1.uf_inc)
-    s21 = np.asarray(p2.uf_ref) / np.asarray(p1.uf_inc)
+    def _windowed_dft(t_arr, sig_arr, f_arr, probe_idx=0):
+        t = np.asarray(t_arr, dtype=float)
+        y = np.asarray(sig_arr, dtype=float)
+        if y.ndim > 1:
+            y = y[probe_idx]
+        n = len(t)
+        win = np.ones(n, dtype=float)
+        taper_start = int(0.65 * n)
+        if taper_start < n - 1:
+            idx = np.arange(taper_start, n, dtype=float)
+            win[taper_start:] = 0.5 * (1.0 + np.cos(np.pi * (idx - taper_start) / (n - 1 - taper_start)))
+        dt = float(t[1] - t[0]) if n > 1 else 1.0
+        phase = -2j * np.pi * np.outer(f_arr, t)
+        return (np.exp(phase) @ (y * win)) * dt
+
+    if args.with_sma:
+        u1 = _windowed_dft(p1.u_data.ui_time[1], p1.ut_tot, freqs, probe_idx=1)
+        i1 = _windowed_dft(p1.i_data.ui_time[0], p1.it_tot, freqs, probe_idx=0)
+        u2 = _windowed_dft(p2.u_data.ui_time[1], p2.ut_tot, freqs, probe_idx=1)
+        i2 = _windowed_dft(p2.i_data.ui_time[0], p2.it_tot, freqs, probe_idx=0)
+        sgn1 = 1.0 if np.real(np.vdot(u1, i1)) >= 0 else -1.0
+        sgn2 = 1.0 if np.real(np.vdot(u2, i2)) >= 0 else -1.0
+        z_cal = 50.0
+        a1 = 0.5 * (u1 + z_cal * sgn1 * i1)
+        b1 = 0.5 * (u1 - z_cal * sgn1 * i1)
+        a2 = 0.5 * (u2 + z_cal * sgn2 * i2)
+        s11 = b1 / a1
+        s21 = a2 / a1
+    else:
+        s11 = np.asarray(p1.uf_ref) / np.asarray(p1.uf_inc)
+        s21 = np.asarray(p2.uf_ref) / np.asarray(p1.uf_inc)
 
     np.savez(os.path.join(sim_root, "sparam_results.npz"), freqs=freqs, s11=s11, s21=s21)
-    plot_results(freqs, s11, s21, geom, sim_root, args.fc, args.no_show)
+
+    json_stem = os.path.splitext(os.path.basename(args.json))[0]
+    csv_path = os.path.join(launch_dir, f"{json_stem}_sparam_results.csv")
+    csv_out = np.column_stack([
+        freqs / 1e9,
+        20.0 * np.log10(np.maximum(np.abs(s11), 1e-12)),
+        np.angle(s11, deg=True),
+        20.0 * np.log10(np.maximum(np.abs(s21), 1e-12)),
+        np.angle(s21, deg=True),
+    ])
+    np.savetxt(csv_path, csv_out, delimiter=",", header="Freq_GHz,S11_dB,S11_deg,S21_dB,S21_deg", comments="")
+    print(f"Saved CSV to: {csv_path}")
+
+    plot_results(freqs, s11, s21, geom, sim_root, args.fc, args.no_show, json_stem, launch_dir)
     return 0
 
 
