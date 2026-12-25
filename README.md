@@ -182,7 +182,7 @@ Values are stored at full precision and rounded only when printed.
 ```
 usage: openems_easyeda_lpf.py [-h] --json JSON --fc FC [--fmax FMAX] [--res-max RES_MAX]
                               [--end-criteria END_CRITERIA] [--sim-dir SIM_DIR] [--dry-run]
-                              [--post-only] [--no-show]
+                              [--post-only] [--no-show] [--with-sma]
 ```
 ### Features
 
@@ -191,10 +191,18 @@ usage: openems_easyeda_lpf.py [-h] --json JSON --fc FC [--fmax FMAX] [--res-max 
 - **MSL Port Excitation & De-embedding:** Extends 50 Ω feed lines into the `PML_8` boundaries and places two `MSLPort` excitations with `FeedShift` and `MeasPlaneShift` calibrated outside the PML zone to extract S<sub>11</sub> and S<sub>21</sub> from `10 MHz` to 2.2 × F<sub>c</sub>.
 - **Field Dump & Visualization (`plot_results`):** Records a frequency-domain electric field slice (`Ef_Fc.h5`) at mid-substrate (`z = h/2`) at F<sub>c</sub>, saves S-parameter archives (`sparam_results.npz`), and plots |S<sub>21</sub>|, |S<sub>11</sub>|, and the |E<sub>z</sub>| field distribution overlaid with the cyan PCB copper outline.
 - **CLI Controls (`main`):** Supports `--dry-run` (geometry/mesh inspection via `AppCSXCAD`), `--post-only` (re-plotting saved results), `--no-show` (headless PNG export), and overrides for `--fmax`, `--res-max`, `--end-criteria`, and `--sim-dir`.
+- Simulate the SMA inputs by using parameter `--with-sma`. Without this parameter, only the filter section is simulated.
 
 Sample output from a 3D openEMS FDTD simulation on 2.3GHz 5th order low pass filter PCB (json) generated using butterfly_lpf.py
 
 <img src="2300MHz_Ord5_mask_off_35.0mm_butterfly_stub_lpf_openems_results.png" width="800px" />
+
+## Interactive 3D PyVista overlay of openEMS model.xml CAD geometry and Ef_Fc.h5 |Ez| fields
+```
+usage: view_3d_overlay.py [path/to/model.xml] [path/to/Ef_Fc.h5]
+automatically finds newest openems_lpf_* temp folder
+```
+
 
 ## 3d field overlay
 
