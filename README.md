@@ -198,7 +198,7 @@ Sample output from a 3D openEMS FDTD simulation on 2.3GHz 5th order low pass fil
 
 ## 3d field overlay
 
-<img src="3d_field_overlay.png" width=800px" />
+<img src="3d_field_overlay.png" width="800px" />
 
 ## 3d rendered pcb sample
 
