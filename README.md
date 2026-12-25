@@ -194,7 +194,11 @@ usage: openems_easyeda_lpf.py [-h] --json JSON --fc FC [--fmax FMAX] [--res-max 
 
 Sample output from a 3D openEMS FDTD simulation on 2.3GHz 5th order low pass filter PCB (json) generated using butterfly_lpf.py
 
-<img src="lpf_openems_2300MHz_vias.png" width="800px" />
+<img src="2300MHz_Ord5_mask_off_35.0mm_butterfly_stub_lpf_openems_results.png" width="800px" />
+
+## 3d field overlay
+
+<img src="3d_field_overlay.png" width=800px" />
 
 ## 3d rendered pcb sample
 
