@@ -195,7 +195,10 @@ usage: openems_easyeda_lpf.py [-h] --json JSON --fc FC [--fmax FMAX] [--res-max 
 
 Sample output from a 3D openEMS FDTD simulation on 2.3GHz 5th order low pass filter PCB (json) generated using butterfly_lpf.py
 
-<img src="2300MHz_Ord5_mask_off_35.0mm_butterfly_stub_lpf_openems_results.png" width="800px" />
+| With SMA | Filter only |
+| :---: | :---: |
+| <img src="2300MHz_Ord5_mask_off_35.0mm_butterfly_stub_lpf_openems_results.png" width="400" alt="With SMA" /> | <img src="2300MHz_Ord5_mask_off_35.0mm_butterfly_stub_lpf_openems_results_filter_only.png" width="400" alt="Filter Only" /> |
+
 
 ## Interactive 3D PyVista overlay of openEMS model.xml CAD geometry and Ef_Fc.h5 |Ez| fields
 ```
@@ -203,10 +206,12 @@ usage: view_3d_overlay.py [path/to/model.xml] [path/to/Ef_Fc.h5]
 automatically finds newest openems_lpf_* temp folder
 ```
 
+### 3d field overlay with and without the sma
 
-## 3d field overlay
+| With SMA | Filter only |
+| :---: | :---: |
+| <img src="3d_field_overlay.png" width="400" alt="With SMA" /> | <img src="3d_field_overlay_filter_only.png" width="400" alt="Filter Only" /> |
 
-<img src="3d_field_overlay.png" width="800px" />
 
 ## 3d rendered pcb sample
 
