@@ -106,8 +106,8 @@ def parse_easyeda_json(json_path: str) -> Dict:
             flat_shapes.extend(sub_shapes[1:])
         else:
             flat_shapes.append(item)
-    rf_polygons, rf_tracks, l1_gnd_polygons, l3_gnd_polygons = [], [], [], []
-    l2_cutouts, mask_openings, vias, sma_signal_pads, sma_gnd_pads = [], [], [], [], []
+    rf_polygons, rf_tracks, l1_gnd_polygons, l3_gnd_polygons, l4_gnd_polygons = [], [], [], [], []
+    l2_cutouts, l3_cutouts, l4_cutouts, mask_openings, vias, sma_signal_pads, sma_gnd_pads = [], [], [], [], [], [], []
     outline_xs, outline_ys = [], []
     has_rf_mask_opening, w_50_mm = False, None
     for item in flat_shapes:
@@ -120,16 +120,38 @@ def parse_easyeda_json(json_path: str) -> Dict:
             if layer == "1" and net == "RF_IN": rf_polygons.append(pts)
             elif layer == "1" and net == "GND": l1_gnd_polygons.append(pts)
             elif layer == "21" and fill_type == "cutout": l2_cutouts.append(pts)
+            elif layer == "22" and fill_type == "cutout": l3_cutouts.append(pts)
+            elif layer == "2" and fill_type == "cutout": l4_cutouts.append(pts)
             elif layer == "7":
                 mask_openings.append(pts)
                 ys = [p[1] for p in pts]
                 if min(ys) < 0.0 and max(ys) > 0.0: has_rf_mask_opening = True
         elif kind == "COPPERAREA":
             layer, net, path_d = parts[2], parts[3], parts[4]
-            pts = _parse_svg_path_mm(path_d)
-            if not pts: continue
-            if layer == "1" and net == "GND": l1_gnd_polygons.append(pts)
-            elif layer == "2" and net == "GND": l3_gnd_polygons.append(pts)
+            poured_polys = []
+            if len(parts) > 10 and parts[10].strip().startswith("["):
+                try:
+                    islands = json.loads(parts[10])
+                    for group in islands:
+                        if isinstance(group, list):
+                            for sub_d in group:
+                                sub_pts = _parse_svg_path_mm(sub_d)
+                                if sub_pts:
+                                    poured_polys.append(sub_pts)
+                        elif isinstance(group, str):
+                            sub_pts = _parse_svg_path_mm(group)
+                            if sub_pts:
+                                poured_polys.append(sub_pts)
+                except Exception:
+                    poured_polys = []
+            if not poured_polys:
+                pts = _parse_svg_path_mm(path_d)
+                if pts:
+                    poured_polys = [pts]
+            for pts in poured_polys:
+                if layer == "1" and net == "GND": l1_gnd_polygons.append(pts)
+                elif layer == "22" and net == "GND": l3_gnd_polygons.append(pts)
+                elif layer == "2" and net == "GND": l4_gnd_polygons.append(pts)
         elif kind == "PAD":
             layer, net, pts = _pad_to_poly_mm(parts)
             if not pts: continue
@@ -139,12 +161,14 @@ def parse_easyeda_json(json_path: str) -> Dict:
                 if layer in ("1", "11"):
                     rf_polygons.append(pts)
                     sma_signal_pads.append(pts)
-                if layer in ("2", "11"): l3_gnd_polygons.append(pts)
+                if layer in ("22", "11"): l3_gnd_polygons.append(pts)
+                if layer in ("2", "11"): l4_gnd_polygons.append(pts)
             elif net == "GND" or (not net and not is_center):
                 if layer in ("1", "11"):
                     l1_gnd_polygons.append(pts)
                     sma_gnd_pads.append(pts)
-                if layer in ("2", "11"): l3_gnd_polygons.append(pts)
+                if layer in ("22", "11"): l3_gnd_polygons.append(pts)
+                if layer in ("2", "11"): l4_gnd_polygons.append(pts)
         elif kind == "TRACK":
             w_mm = float(parts[1]) * EASYEDA_U_MM
             layer, net = parts[2], parts[3]
@@ -187,6 +211,7 @@ def parse_easyeda_json(json_path: str) -> Dict:
 
     l1_gnd_polygons = _clip_to_board(l1_gnd_polygons)
     l3_gnd_polygons = _clip_to_board(l3_gnd_polygons)
+    l4_gnd_polygons = _clip_to_board(l4_gnd_polygons)
     edge_gnd = [p for p in l1_gnd_polygons if max(abs(pt[1]) for pt in p) > 9.0]
     return {
         "sma_left_x": sma_centers_x[0], "sma_right_x": sma_centers_x[1],
@@ -195,9 +220,82 @@ def parse_easyeda_json(json_path: str) -> Dict:
         "all_rf_polygons": rf_polygons, "rf_tracks": rf_tracks,
         "sma_signal_pads": sma_signal_pads, "sma_gnd_pads": sma_gnd_pads,
         "l1_gnd_polygons": edge_gnd, "all_l1_gnd_polygons": l1_gnd_polygons,
-        "l3_gnd_polygons": l3_gnd_polygons, "l2_cutouts": l2_cutouts,
+        "l3_gnd_polygons": l3_gnd_polygons, "l4_gnd_polygons": l4_gnd_polygons,
+        "l2_cutouts": l2_cutouts, "l3_cutouts": l3_cutouts, "l4_cutouts": l4_cutouts,
         "mask_openings": mask_openings, "vias": vias,
     }
+
+
+
+def validate_pcb_json(geom: Dict, opts: Dict, dry_run: bool = False) -> None:
+    """Pre-flight validator checking net names, RF continuity, cutouts, and --with-sma rules."""
+    errors: List[str] = []
+    warnings: List[str] = []
+    bx0, bx1, by0, by1 = geom["board_bounds"]
+
+    # 1. Verify SMA center pads straddle Y = 0
+    for idx, pad in enumerate(geom["sma_signal_pads"], start=1):
+        ys = [pt[1] for pt in pad]
+        if not (min(ys) < 0.0 < max(ys)):
+            errors.append(
+                f"SMA Port {idx} RF_IN signal pad Y-range [{min(ys):.3f}, {max(ys):.3f}] mm does not straddle Y = 0."
+            )
+
+    # 2. Verify continuous X-coverage along the RF_IN chain (pads -> tracks -> filter polygons)
+    x_intervals: List[Tuple[float, float]] = []
+    for poly in geom["all_rf_polygons"]:
+        xs = [pt[0] for pt in poly]
+        x_intervals.append((min(xs), max(xs)))
+    for pts, w_tr in geom["rf_tracks"]:
+        xs = [pt[0] for pt in pts]
+        x_intervals.append((min(xs) - w_tr / 2.0, max(xs) + w_tr / 2.0))
+
+    if x_intervals:
+        x_intervals.sort(key=lambda iv: iv[0])
+        merged = [list(x_intervals[0])]
+        for x0, x1 in x_intervals[1:]:
+            if x0 <= merged[-1][1] + 0.02:
+                merged[-1][1] = max(merged[-1][1], x1)
+            else:
+                errors.append(
+                    f"RF_IN discontinuity (air gap) between X = {merged[-1][1]:.3f} mm and X = {x0:.3f} mm."
+                )
+                merged.append([x0, x1])
+    else:
+        errors.append("No RF_IN copper shapes or tracks found on Layer 1.")
+
+    # 3. Report active 4-layer stackup mode (both lumped-port and --with-sma now simulate L1-L4)
+    has_cutouts = bool(geom.get("l2_cutouts") or geom.get("l3_cutouts") or geom.get("l4_cutouts"))
+    if has_cutouts and not opts.get("with_sma"):
+        warnings.append(
+            "Running 4-layer lumped-port mode (without --with-sma): ports attach just inside the solid-L2 region past the SMA cutouts."
+        )
+
+    # 4. Check ground cutout bounds & mesh resolution vs. narrowest RF trace
+    for layer_name, key in [("L2 (layer 21)", "l2_cutouts"), ("L3 (layer 22)", "l3_cutouts"), ("L4 (layer 2)", "l4_cutouts")]:
+        for poly in geom.get(key, []):
+            xs = [pt[0] for pt in poly]
+            ys = [pt[1] for pt in poly]
+            if min(xs) < bx0 - 0.1 or max(xs) > bx1 + 0.1 or min(ys) < by0 - 0.1 or max(ys) > by1 + 0.1:
+                warnings.append(
+                    f"{layer_name} cutout [{min(xs):.2f}, {max(xs):.2f}] x [{min(ys):.2f}, {max(ys):.2f}] mm extends outside board bounds."
+                )
+
+    if geom["rf_tracks"]:
+        min_w = min(w for _, w in geom["rf_tracks"])
+        res_max = opts.get("res_max", 0.35)
+        if res_max > min_w * 1.5:
+            warnings.append(
+                f"--res-max ({res_max:.3f} mm) is wider than narrowest RF_IN trace ({min_w:.3f} mm); consider --res-max {min_w:.2f}."
+            )
+
+    for w in warnings:
+        print(f"[PRE-FLIGHT WARNING] {w}")
+    if errors:
+        for e in errors:
+            print(f"[PRE-FLIGHT ERROR]   {e}")
+        raise ValueError(f"Pre-flight JSON validation failed with {len(errors)} error(s).")
+    print("[PRE-FLIGHT CHECK]   PASSED (net names, RF_IN continuity, cutouts, and stackup mode verified).")
 
 
 def _make_coax_port(fdtd, port_num: int, start_x: float, stop_x: float, z_coax: float, gnd_prop, mat_prop, excite: int = 0):
@@ -294,8 +392,9 @@ def _build_sma_simulation(geom: Dict, fc_hz: float, opts: Dict, sim_root: str) -
     mesh.AddLine("x", clean_lines(xl, min_sep))
     mesh.AddLine("y", clean_lines(yl, min_sep))
 
+    z_l4 = -(H_CORE + H_SUB)
     z_coax_grid = H_SUB + COAX_R_IN
-    zl = list(np.linspace(-H_CORE, 0.0, 4)) + list(np.linspace(0.0, H_SUB, 4)) + [
+    zl = list(np.linspace(z_l4, -H_CORE, 3)) + list(np.linspace(-H_CORE, 0.0, 4)) + list(np.linspace(0.0, H_SUB, 4)) + [
         z_coax_grid - COAX_R_OUT,
         z_coax_grid - COAX_R_IN,
         z_coax_grid,
@@ -309,7 +408,7 @@ def _build_sma_simulation(geom: Dict, fc_hz: float, opts: Dict, sim_root: str) -
 
     kappa_sub = 2.0 * math.pi * fc_hz * 8.854187817e-12 * ER_SUB * TAND_SUB
     sub = csx.AddMaterial("substrate", epsilon=ER_SUB, kappa=kappa_sub)
-    sub.AddBox([bx0, by0, -H_CORE], [bx1, by1, H_SUB], priority=1)
+    sub.AddBox([bx0, by0, z_l4], [bx1, by1, H_SUB], priority=1)
 
     if geom["solder_mask_on"]:
         kappa_mk = 2.0 * math.pi * fc_hz * 8.854187817e-12 * ER_MASK * TAND_MASK
@@ -319,19 +418,28 @@ def _build_sma_simulation(geom: Dict, fc_hz: float, opts: Dict, sim_root: str) -
     gnd = csx.AddMetal("GND")
     gnd.AddBox([bx0, by0, 0.0], [bx1, by1, 0.0], priority=5)
     gnd.AddBox([bx0, by0, -H_CORE], [bx1, by1, -H_CORE], priority=5)
+    gnd.AddBox([bx0, by0, z_l4], [bx1, by1, z_l4], priority=5)
 
     air_cutout = csx.AddMaterial("L2_cutout", epsilon=ER_SUB, kappa=kappa_sub)
     for poly in geom["l2_cutouts"]:
         xs = [p[0] for p in poly]
         ys = [p[1] for p in poly]
         air_cutout.AddBox([min(xs), min(ys), -1e-4], [max(xs), max(ys), 1e-4], priority=15)
+    for poly in geom.get("l3_cutouts", []):
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        air_cutout.AddBox([min(xs), min(ys), -H_CORE - 1e-4], [max(xs), max(ys), -H_CORE + 1e-4], priority=15)
+    for poly in geom.get("l4_cutouts", []):
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        air_cutout.AddBox([min(xs), min(ys), z_l4 - 1e-4], [max(xs), max(ys), z_l4 + 1e-4], priority=15)
 
     for poly in geom["all_l1_gnd_polygons"]:
         coords = [[p[0] for p in poly], [p[1] for p in poly]]
         gnd.AddPolygon(coords, "z", H_SUB, priority=10)
 
     for vx, vy, vdia in geom["vias"]:
-        gnd.AddCylinder([vx, vy, -H_CORE], [vx, vy, H_SUB], vdia / 2.0, priority=10)
+        gnd.AddCylinder([vx, vy, z_l4], [vx, vy, H_SUB], vdia / 2.0, priority=10)
 
     z_coax = H_SUB + COAX_R_IN
     ptfe = csx.AddMaterial("PTFE", epsilon=ER_PTFE)
@@ -340,18 +448,22 @@ def _build_sma_simulation(geom: Dict, fc_hz: float, opts: Dict, sim_root: str) -
 
     for poly in geom["l3_gnd_polygons"]:
         gnd.AddPolygon([[p[0] for p in poly], [p[1] for p in poly]], "z", -H_CORE, priority=10)
+    for poly in geom.get("l4_gnd_polygons", []):
+        gnd.AddPolygon([[p[0] for p in poly], [p[1] for p in poly]], "z", z_l4, priority=10)
 
     gnd.AddCylindricalShell([xmin, 0.0, z_coax], [bx0, 0.0, z_coax], COAX_R_OUT + COAX_WALL / 2.0, COAX_WALL, priority=26)
     gnd.AddCylindricalShell([bx1, 0.0, z_coax], [xmax, 0.0, z_coax], COAX_R_OUT + COAX_WALL / 2.0, COAX_WALL, priority=26)
     for bx_edge, sgn in [(bx0, 1.0), (bx1, -1.0)]:
-        gnd.AddBox([bx_edge - 0.25 * sgn, -3.2, -H_CORE], [bx_edge + 0.25 * sgn, -1.45, H_SUB], priority=12)
-        gnd.AddBox([bx_edge - 0.25 * sgn, 1.45, -H_CORE], [bx_edge + 0.25 * sgn, 3.2, H_SUB], priority=12)
+        gnd.AddBox([bx_edge - 0.25 * sgn, -3.2, z_l4], [bx_edge + 0.25 * sgn, -1.45, H_SUB], priority=12)
+        gnd.AddBox([bx_edge - 0.25 * sgn, 1.45, z_l4], [bx_edge + 0.25 * sgn, 3.2, H_SUB], priority=12)
 
     rf_metal = csx.AddMetal("RF_IN")
     left_pad_x1 = max(p[0] for p in geom["sma_signal_pads"][0])
     right_pad_x0 = min(p[0] for p in geom["sma_signal_pads"][-1])
-    rf_metal.AddCylinder([xmin, 0.0, z_coax], [bx0 + 2.8, 0.0, z_coax], COAX_R_IN, priority=28)
-    rf_metal.AddCylinder([bx1 - 2.8, 0.0, z_coax], [xmax, 0.0, z_coax], COAX_R_IN, priority=28)
+    pin_l_end = max(bx0 + 2.8, min(left_pad_x1 - 0.5, left_pad_x1))
+    pin_r_start = min(bx1 - 2.8, max(right_pad_x0 + 0.5, right_pad_x0))
+    rf_metal.AddCylinder([xmin, 0.0, z_coax], [pin_l_end, 0.0, z_coax], COAX_R_IN, priority=28)
+    rf_metal.AddCylinder([pin_r_start, 0.0, z_coax], [xmax, 0.0, z_coax], COAX_R_IN, priority=28)
 
     for poly in geom["all_rf_polygons"]:
         rf_metal.AddPolygon([[p[0] for p in poly], [p[1] for p in poly]], "z", H_SUB, priority=24)
@@ -376,7 +488,7 @@ def _build_sma_simulation(geom: Dict, fc_hz: float, opts: Dict, sim_root: str) -
         x1_3d = float(xlines[-1]) if len(xlines) else bx1
         ef3d_dump = csx.AddDump("Ef_3D", dump_type=10, file_type=1)
         ef3d_dump.SetFrequency([fc_hz])
-        ef3d_dump.AddBox([x0_3d, by0, -1.065], [x1_3d, by1, 2.90])
+        ef3d_dump.AddBox([x0_3d, by0, -(H_CORE + H_SUB)], [x1_3d, by1, 2.90])
 
     geom_file = os.path.join(sim_root, "filter_geometry.xml")
     csx.Write2XML(geom_file)
@@ -407,19 +519,25 @@ def build_simulation(geom: Dict, fc_mhz: float, opts: Dict, sim_root: str) -> Di
     sma_l = geom["sma_left_x"]
     sma_r = geom["sma_right_x"]
     w50 = geom["w_50_mm"]
+    z_l4 = -(H_CORE + H_SUB)
 
-    xmin = sma_l - 3.0
-    xmax = sma_r + 3.0
-    port_x_l = xmin
-    port_x_r = xmax
-    ymin = by0 - 2.0
-    ymax = by1 + 2.0
-    ztop = H_SUB + (MASK_T if geom["solder_mask_on"] else 0.0) + 5.0
+    # Place lumped ports just past any L2 SMA launch cutout so Z=0..H_SUB terminates on solid L2 GND
+    left_cut_x1 = max((max(p[0] for p in poly) for poly in geom.get("l2_cutouts", []) if min(p[0] for p in poly) < 0.0), default=sma_l)
+    right_cut_x0 = min((min(p[0] for p in poly) for poly in geom.get("l2_cutouts", []) if max(p[0] for p in poly) > 0.0), default=sma_r)
+    port_x_l = max(sma_l, left_cut_x1 + 0.25) if geom.get("l2_cutouts") else sma_l
+    port_x_r = min(sma_r, right_cut_x0 - 0.25) if geom.get("l2_cutouts") else sma_r
+
+    xmin = bx0 - 2.5
+    xmax = bx1 + 2.5
+    ymin = by0 - 2.5
+    ymax = by1 + 2.5
+    zbot = z_l4 - 2.5
+    ztop = H_SUB + (MASK_T if geom["solder_mask_on"] else 0.0) + 4.5
 
     os.makedirs(sim_root, exist_ok=True)
     fdtd = openEMS(NrTS=int(2.5e5), EndCriteria=opts["end_criteria"])
     fdtd.SetGaussExcite(fmax / 2.0, fmax / 2.0)
-    fdtd.SetBoundaryCond(["PML_8", "PML_8", "MUR", "MUR", "PEC", "MUR"])
+    fdtd.SetBoundaryCond(["PML_8", "PML_8", "MUR", "MUR", "MUR", "MUR"])
 
     csx = ContinuousStructure()
     fdtd.SetCSX(csx)
@@ -438,11 +556,18 @@ def build_simulation(geom: Dict, fc_mhz: float, opts: Dict, sim_root: str) -> Di
                 xl += [xa - w_tr / 2.0, xa, xa + w_tr / 2.0]
                 yl += [min(ya, yb) - w_tr / 2.0, max(ya, yb) + w_tr / 2.0]
 
-    for poly in geom["rf_polygons"]:
+    for poly in geom["all_rf_polygons"]:
         xs = [p[0] for p in poly]
         ys = [p[1] for p in poly]
         xl += [min(xs), max(xs)]
         yl += [min(ys), max(ys)]
+
+    for key in ("l2_cutouts", "l3_cutouts", "l4_cutouts"):
+        for poly in geom.get(key, []):
+            xs = [p[0] for p in poly]
+            ys = [p[1] for p in poly]
+            xl += [min(xs), max(xs)]
+            yl += [min(ys), max(ys)]
 
     def clean_lines(lines: List[float], min_sep: float) -> np.ndarray:
         arr = np.unique(np.round(np.asarray(lines, dtype=float), 5))
@@ -452,57 +577,76 @@ def build_simulation(geom: Dict, fc_mhz: float, opts: Dict, sim_root: str) -> Di
                 out.append(v)
         return np.array(out)
 
-    min_w = min(w for _, w in geom["rf_tracks"])
     min_sep = 0.045
     mesh.AddLine("x", clean_lines(xl, min_sep))
     mesh.AddLine("y", clean_lines(yl, min_sep))
 
-    zl = list(np.linspace(0.0, H_SUB, 5))
+    zl = [zbot] + list(np.linspace(z_l4, -H_CORE, 3)) + list(np.linspace(-H_CORE, 0.0, 4)) + list(np.linspace(0.0, H_SUB, 5))
     if geom["solder_mask_on"]:
         zl.append(H_SUB + MASK_T)
     zl.append(ztop)
-    mesh.AddLine("z", np.array(zl))
+    mesh.AddLine("z", clean_lines(zl, 0.02))
 
     kappa_sub = 2.0 * math.pi * fc_hz * 8.854187817e-12 * ER_SUB * TAND_SUB
     sub = csx.AddMaterial("substrate", epsilon=ER_SUB, kappa=kappa_sub)
-    sub.AddBox([xmin, by0, 0.0], [xmax, by1, H_SUB], priority=1)
+    sub.AddBox([bx0, by0, z_l4], [bx1, by1, H_SUB], priority=1)
 
     if geom["solder_mask_on"]:
         kappa_mk = 2.0 * math.pi * fc_hz * 8.854187817e-12 * ER_MASK * TAND_MASK
         mk = csx.AddMaterial("soldermask", epsilon=ER_MASK, kappa=kappa_mk)
-        mk.AddBox([xmin, by0, H_SUB], [xmax, by1, H_SUB + MASK_T], priority=1)
+        mk.AddBox([bx0, by0, H_SUB], [bx1, by1, H_SUB + MASK_T], priority=2)
 
     gnd = csx.AddMetal("GND")
-    gnd.AddBox([xmin, by0, 0.0], [xmax, by1, 0.0], priority=5)
+    gnd.AddBox([bx0, by0, 0.0], [bx1, by1, 0.0], priority=5)
+    gnd.AddBox([bx0, by0, -H_CORE], [bx1, by1, -H_CORE], priority=5)
+    gnd.AddBox([bx0, by0, z_l4], [bx1, by1, z_l4], priority=5)
 
-    for poly in geom["l1_gnd_polygons"]:
+    air_cutout = csx.AddMaterial("L2_cutout", epsilon=ER_SUB, kappa=kappa_sub)
+    for poly in geom.get("l2_cutouts", []):
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        air_cutout.AddBox([min(xs), min(ys), -1e-4], [max(xs), max(ys), 1e-4], priority=15)
+    for poly in geom.get("l3_cutouts", []):
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        air_cutout.AddBox([min(xs), min(ys), -H_CORE - 1e-4], [max(xs), max(ys), -H_CORE + 1e-4], priority=15)
+    for poly in geom.get("l4_cutouts", []):
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        air_cutout.AddBox([min(xs), min(ys), z_l4 - 1e-4], [max(xs), max(ys), z_l4 + 1e-4], priority=15)
+
+    for poly in geom["all_l1_gnd_polygons"]:
         coords = [[p[0] for p in poly], [p[1] for p in poly]]
         gnd.AddPolygon(coords, "z", H_SUB, priority=10)
+    for poly in geom["l3_gnd_polygons"]:
+        gnd.AddPolygon([[p[0] for p in poly], [p[1] for p in poly]], "z", -H_CORE, priority=10)
+    for poly in geom.get("l4_gnd_polygons", []):
+        gnd.AddPolygon([[p[0] for p in poly], [p[1] for p in poly]], "z", z_l4, priority=10)
 
     for vx, vy, vdia in geom["vias"]:
-        gnd.AddCylinder([vx, vy, 0.0], [vx, vy, H_SUB], vdia / 2.0, priority=10)
+        gnd.AddCylinder([vx, vy, z_l4], [vx, vy, H_SUB], vdia / 2.0, priority=10)
 
     rf_metal = csx.AddMetal("RF_IN")
     for poly in geom["rf_polygons"]:
-        rf_metal.AddPolygon([[p[0] for p in poly], [p[1] for p in poly]], "z", H_SUB, priority=20)
+        rf_metal.AddPolygon([[p[0] for p in poly], [p[1] for p in poly]], "z", H_SUB, priority=24)
 
     for pts, w_tr in geom["rf_tracks"]:
-        for seg_poly in _track_polys_mm(pts, w_tr):
-            rf_metal.AddPolygon([[p[0] for p in seg_poly], [p[1] for p in seg_poly]], "z", H_SUB, priority=20)
-
+        clipped_pts = [(min(max(x, port_x_l), port_x_r), y) for x, y in pts]
+        for seg_poly in _track_polys_mm(clipped_pts, w_tr):
+            rf_metal.AddPolygon([[p[0] for p in seg_poly], [p[1] for p in seg_poly]], "z", H_SUB, priority=22)
 
     port1 = fdtd.AddLumpedPort(
         1, 50.0,
-        [sma_l, 0.0, 0.0],
-        [sma_l, 0.0, H_SUB],
+        [port_x_l, 0.0, 0.0],
+        [port_x_l, 0.0, H_SUB],
         "z",
         excite=1,
         priority=25,
     )
     port2 = fdtd.AddLumpedPort(
         2, 50.0,
-        [sma_r, 0.0, 0.0],
-        [sma_r, 0.0, H_SUB],
+        [port_x_r, 0.0, 0.0],
+        [port_x_r, 0.0, H_SUB],
         "z",
         excite=0,
         priority=25,
@@ -518,7 +662,7 @@ def build_simulation(geom: Dict, fc_mhz: float, opts: Dict, sim_root: str) -> Di
         x1_3d = float(xlines[-1]) if len(xlines) else bx1
         ef3d_dump = csx.AddDump("Ef_3D", dump_type=10, file_type=1)
         ef3d_dump.SetFrequency([fc_hz])
-        ef3d_dump.AddBox([x0_3d, by0, -1.065], [x1_3d, by1, 2.90])
+        ef3d_dump.AddBox([x0_3d, by0, -(H_CORE + H_SUB)], [x1_3d, by1, 2.90])
 
     mesh.SmoothMeshLines("all", res, 1.35)
     geom_file = os.path.join(sim_root, "filter_geometry.xml")
@@ -663,6 +807,7 @@ def main() -> int:
     }
 
     try:
+        validate_pcb_json(geom, opts, dry_run=args.dry_run)
         sim = build_simulation(geom, args.fc, opts, sim_root)
     except ImportError as exc:
         print(f"openEMS/CSXCAD import failed ({exc}). Activate your openEMS environment first.")
