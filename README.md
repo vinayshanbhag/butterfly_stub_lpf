@@ -213,10 +213,4 @@ automatically finds newest openems_lpf_* temp folder
 | <img src="3d_field_overlay.png" width="400" alt="With SMA" /> | <img src="3d_field_overlay_filter_only.png" width="400" alt="Filter Only" /> |
 
 
-## 3d rendered pcb sample
-
-2.3GHz 5th order low pass filter
-
-<img src="2.3GHz_lpf_pcb_render.png" width="400px" />
-
 > **Status:** analytical first pass, calibrated against Open EMS simulation. Yet to be verified after fabrication.
